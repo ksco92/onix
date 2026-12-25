@@ -124,7 +124,7 @@ jobs:
     name: Wheel (macos ${{ matrix.target }})
     needs: version_check
     if: needs.version_check.outputs.skip == 'false'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     strategy:
       fail-fast: false
