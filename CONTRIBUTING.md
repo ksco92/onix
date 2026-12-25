@@ -298,11 +298,26 @@ that a test would notice if that line's logic were wrong. It is slow by design
 
 ```sh
 cargo install cargo-mutants --locked
-make mutants
+make mutants        # full run
+make mutants-diff   # only mutants in MUTANTS_BASE...HEAD
 ```
 
+[`.cargo/mutants.toml`](.cargo/mutants.toml) excludes
+`crates/onix-arrow/src/profile.rs` from default runs because it only compiles
+under `--features profile`; test it explicitly with:
+
+```sh
+cargo mutants --no-config -p onix-arrow --features profile -f crates/onix-arrow/src/profile.rs
+```
+
+`MUTANTS_JOBS` defaults to `max(1, ncpu / 2)` (override with `MUTANTS_JOBS=<n>`),
+and `MUTANTS_BASE` defaults to `origin/main` for `make mutants-diff`. When
+`cargo-nextest` is on `PATH`, both targets pass `--test-tool=nextest` for
+fail-fast test runs; otherwise they fall back to `cargo test`.
+
 `perf/MUTANTS.md` holds the mutant enumeration, the equivalent-mutant list and the
-reproduce command; re-run `make mutants` after touching that logic.
+reproduce command; re-run `make mutants` or `make mutants-diff` after touching
+that logic.
 
 ## Wheels and publishing
 
