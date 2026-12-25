@@ -86,6 +86,19 @@ CI also exports the same `cargo llvm-cov` line-coverage run as an lcov file
 and uploads it to Codecov for the README coverage badge, so `onix-py` is
 excluded there for the identical reason it is excluded from `make coverage`.
 
+## Layout
+
+```
+crates/onix-core   # the diff engine (library, no I/O)
+crates/onix-cli    # the `onix` binary (thin CLI over the core)
+crates/onix-arrow  # Arrow table diffing (schema diff and keyed row diff)
+crates/onix-py     # PyO3 bindings, published as `deepdiff-rs`
+docs/design/       # algorithm/invariant reference pages (list-diff, ignore-order, value-model, value-conversion, depth-budget, row-diff)
+scripts/           # gen_goldens.py: regenerates tests/golden/ from real DeepDiff
+tests/golden       # DeepDiff-generated expected outputs (the compatibility corpus)
+perf/              # cross-language benchmark harnesses, RESULTS.md, and MUTANTS.md
+```
+
 ## Reading path
 
 The code is best read in this order, each step building on the last:
