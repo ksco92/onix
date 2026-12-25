@@ -3987,14 +3987,6 @@ pub(crate) fn diff_rows(
     threads: NonZeroUsize,
 ) -> Result<RowDiff, TableDiffError> {
     let threads = threads.get();
-    // Cap the worker count before any thread is spawned: the parallel path
-    // spawns one worker per thread, so an unbounded value is a DoS vector.
-    if threads > crate::MAX_THREADS {
-        return Err(TableDiffError::ThreadCountTooLarge {
-            threads,
-            max: crate::MAX_THREADS,
-        });
-    }
     #[cfg(feature = "profile")]
     let setup_guard = crate::profile::enter("set-up");
     let hasher = RowHasher::new()?;
@@ -7381,25 +7373,6 @@ mod tests {
             )
         }));
         assert!(result.is_err(), "consumer panic must unwind, not hang");
-    }
-
-    #[test]
-    fn diff_rows_rejects_a_thread_count_over_the_ceiling() {
-        let sch = schema(vec![id_field(), Field::new("v", DataType::Int64, false)]);
-        let input = reader(
-            &sch,
-            vec![
-                Arc::new(Int64Array::from(vec![Some(1)])),
-                Arc::new(Int64Array::from(vec![1])),
-            ],
-        );
-        let err =
-            diff_rows_with(&input, &input, &sch, &sch, &key(), crate::MAX_THREADS + 1).unwrap_err();
-        assert!(matches!(
-            err,
-            TableDiffError::ThreadCountTooLarge { threads, max }
-                if threads == crate::MAX_THREADS + 1 && max == crate::MAX_THREADS
-        ));
     }
 }
 

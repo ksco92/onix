@@ -2,11 +2,6 @@
 //! [`crate::TableDiff::to_json`]. Reuses [`crate::row_diff::SideRenderer`],
 //! the same renderer [`crate::TableDiff::cells_changed`]'s `old_value`/
 //! `new_value` use, so no cell renders two different ways in the crate.
-//!
-//! [`MAX_JSON_ROWS`] bounds the row count: the JSON holds one object per row
-//! and one owned string per non-null cell, so memory is proportional to
-//! rows × columns × cell width, uncapped past that row count otherwise. A
-//! batch over the cap is refused with [`crate::TableDiffError::TooManyJsonRows`].
 
 use arrow_array::RecordBatch;
 use arrow_cast::display::FormatOptions;
@@ -15,26 +10,18 @@ use serde_json::{Map, Value as JsonValue};
 use crate::error::TableDiffError;
 use crate::row_diff::{SideRenderer, cell_is_null};
 
-/// The maximum number of row objects this module will render for one
-/// [`RecordBatch`]; see the module doc for what this bounds.
+/// Caps total row objects [`crate::TableDiff::to_json`] renders (row count only; owned-string
+/// memory scales as rows × columns × cell width, with columns and cell width uncapped).
 pub const MAX_JSON_ROWS: usize = 10_000;
 
 /// Renders every row of `batch` to a JSON object keyed by column name.
+/// Caller ([`crate::TableDiff::to_json`]) enforces [`MAX_JSON_ROWS`].
 ///
 /// # Errors
 ///
-/// - [`TableDiffError::TooManyJsonRows`] if `batch.num_rows()` exceeds
-///   [`MAX_JSON_ROWS`].
 /// - [`TableDiffError::Render`] if a cell cannot be rendered to its
 ///   canonical string.
 pub(crate) fn rows_to_json(batch: &RecordBatch) -> Result<Vec<JsonValue>, TableDiffError> {
-    if batch.num_rows() > MAX_JSON_ROWS {
-        return Err(TableDiffError::TooManyJsonRows {
-            rows: batch.num_rows(),
-            max: MAX_JSON_ROWS,
-        });
-    }
-
     let format_options = FormatOptions::default();
     let schema = batch.schema();
     let columns = schema
@@ -71,8 +58,7 @@ mod tests {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
 
-    use super::{MAX_JSON_ROWS, rows_to_json};
-    use crate::error::TableDiffError;
+    use super::rows_to_json;
 
     fn batch(rows: usize) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
@@ -115,22 +101,5 @@ mod tests {
             rows_to_json(&batch(0)).unwrap(),
             Vec::<serde_json::Value>::new()
         );
-    }
-
-    #[test]
-    fn batch_over_the_cap_is_refused() {
-        let error = rows_to_json(&batch(MAX_JSON_ROWS + 1)).unwrap_err();
-        assert_eq!(
-            error,
-            TableDiffError::TooManyJsonRows {
-                rows: MAX_JSON_ROWS + 1,
-                max: MAX_JSON_ROWS,
-            }
-        );
-    }
-
-    #[test]
-    fn batch_at_the_cap_is_accepted() {
-        assert!(rows_to_json(&batch(MAX_JSON_ROWS)).is_ok());
     }
 }
