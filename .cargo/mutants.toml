@@ -1,0 +1,2 @@
+# Only compiles under --features profile; explicit command in CONTRIBUTING.md, Mutation testing.
+exclude_globs = ["crates/onix-arrow/src/profile.rs"]

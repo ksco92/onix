@@ -5,26 +5,39 @@ the survivors and why each is a test gap or an equivalent spot, and how to
 reproduce it. Line coverage proves every line ran; mutation testing proves a
 test would fail if that line's logic were wrong.
 
-## Tooling and reproduce
+## Environment
 
-- `cargo-mutants` 27.1.0; toolchain pinned by `rust-toolchain.toml` (Rust 1.98.0).
+| | |
+|---|---|
+| `onix` | `0.17.1` (`85956c7`) |
+| `cargo-mutants` | `27.1.0` |
+| `rustc` / toolchain | `1.98.0` (pinned by `rust-toolchain.toml`) |
+| Run dates | 2026-10-08 to 2026-10-09 |
+| Host | unrecorded |
+
+## Tooling and reproduce
 
 ```sh
 cargo install cargo-mutants --locked
-make mutants        # cargo mutants --package onix-core --package onix-cli --package onix-arrow
+make mutants        # full run
+make mutants-diff   # only mutants in MUTANTS_BASE...HEAD
 ```
 
-`onix-py` is out of scope; `CONTRIBUTING.md`'s Coverage scope explains why
-(same structural reason it is excluded from line coverage).
+See `CONTRIBUTING.md`, "Mutation testing" for `MUTANTS_JOBS`, `MUTANTS_BASE`,
+optional `cargo-nextest`, `.cargo/mutants.toml`, and the explicit
+`--features profile` command. `onix-py` is out of scope; `CONTRIBUTING.md`'s
+Coverage scope explains why (same structural reason it is excluded from line
+coverage).
 
 ## What is deterministic, and what the tool classifies unreliably
 
-`make mutants` enumerates a deterministic 1511 mutants (`cargo mutants --list
--p onix-core -p onix-cli`: 20 in `onix-cli`, 1491 in `onix-core`, of which
-`hash.rs` has 42, `memo.rs` 25, `lcs.rs` 191) plus 634 in `onix-arrow`
-(`cargo mutants --list -p onix-arrow`). The classification below is of that
-2145-mutant enumeration, one `make mutants` run with cargo-mutants 27.1.0 from
-2026-10-08 to 2026-10-09: 1790 caught, 246 unviable, 49 timeout, 60 missed.
+`make mutants` enumerates a deterministic 2109 mutants (1491 in `onix-core`,
+of which `hash.rs` has 42, `memo.rs` 25, `lcs.rs` 191; 20 in `onix-cli`; 598
+in `onix-arrow`), plus 36 in `crates/onix-arrow/src/profile.rs` under
+`--features profile` (2145 total, 634 in `onix-arrow`; see `CONTRIBUTING.md`,
+"Mutation testing"). The classification table below is from the prior
+2145-mutant run (see Environment): 1790 caught, 246 unviable, 49 timeout, 60
+missed.
 
 | crate / file | mutants | caught | unviable | timeout | missed |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -60,16 +73,15 @@ is what was verified independently of any single run's labels.
 ### Survivors: test gaps, equivalent spots, and `profile.rs`
 
 The 60 missed: 12 were test gaps, killed by tests added in the same change
-(`table_diff.rs` row-cap sum x8, `row_diff.rs:1081` x2, `lcs.rs`
+(`table_diff.rs` row-cap sum x8, `row_diff.rs` `peek_side` guard x2, `lcs.rs`
 non-empty-block guards x2), 36 are in `profile.rs` (below), 12 are equivalent
 spots. Of the 11 timeouts missed at `--timeout 300`, the two
 `has_non_str_keys` sites (`object_diff`, `count_object_diff_leaves`) were test
 gaps killed the same way; nine are equivalent spots.
 
-`profile.rs` is compiled only under the `profile` feature, which `make mutants`
-does not enable. `cargo mutants -p onix-arrow --features profile -f
-crates/onix-arrow/src/profile.rs` classifies its 36: 23 caught, 12 unviable, 1
-timeout, 0 missed.
+`profile.rs` is compiled only under `--features profile`; the explicit command
+in `CONTRIBUTING.md`, "Mutation testing" classifies its 36: 23 caught, 12
+unviable, 1 timeout, 0 missed.
 
 1. **Equivalent viable mutants** — a mutation that compiles and runs but
    cannot change any output, so no test can kill it. Confined to these spots:

@@ -1,4 +1,4 @@
-.PHONY: check stack-check fmt clippy test test-all-features coverage docs deny machete mutants bench python-test
+.PHONY: check stack-check fmt clippy test test-all-features coverage docs deny machete mutants mutants-diff mutants-check bench python-test
 
 # Everything must be green; CI runs this target.
 check: fmt clippy test test-all-features coverage docs deny machete
@@ -33,9 +33,22 @@ machete:
 
 # Mutation testing: slow by design, run periodically, not on every check.
 # Scope and rationale: CONTRIBUTING.md, Coverage scope and Mutation testing.
-mutants:
+MUTANTS_JOBS ?= $(shell n=$$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1); echo $$((n > 1 ? n / 2 : 1)))
+MUTANTS_BASE ?= origin/main
+MUTANTS_TEST_TOOL = $(if $(shell command -v cargo-nextest 2>/dev/null), --test-tool=nextest)
+MUTANTS_FLAGS = --package onix-core --package onix-cli --package onix-arrow -j $(MUTANTS_JOBS)$(MUTANTS_TEST_TOOL)
+
+mutants-check:
 	@command -v cargo-mutants >/dev/null 2>&1 || { echo "cargo-mutants not installed: cargo install cargo-mutants --locked"; exit 1; }
-	cargo mutants --package onix-core --package onix-cli --package onix-arrow
+
+mutants: mutants-check
+	cargo mutants $(MUTANTS_FLAGS)
+
+mutants-diff: mutants-check
+	@diff_file=$$(mktemp) || exit 1; \
+	trap 'rm -f "$$diff_file"' EXIT; \
+	git diff --no-color --no-ext-diff "$(MUTANTS_BASE)...HEAD" > "$$diff_file" || exit 1; \
+	cargo mutants $(MUTANTS_FLAGS) --in-diff "$$diff_file"
 
 # Fails when a shape's debug stack cost exceeds PER_LEVEL_STACK_BYTES in crates/onix-py/src/guard.rs.
 stack-check:
