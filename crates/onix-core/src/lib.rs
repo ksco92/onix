@@ -21,7 +21,7 @@ pub mod value;
 pub(crate) mod test_support;
 
 pub use datetime::{Date, DateTime, Time, TimeDelta};
-pub use diff::{DEFAULT_MAX_DEPTH, DiffOptions, diff, diff_with_max_depth, diff_with_options};
+pub use diff::{DEFAULT_MAX_DEPTH, DiffOptions, diff, diff_with_options};
 pub use error::Error;
 pub use report::Report;
 pub use value::{Builder, Number, Value};
@@ -43,22 +43,11 @@ pub fn exceeds_depth(value: &Value, limit: usize) -> bool {
     diff::deeper_than(value, limit)
 }
 
-/// Returns the version of the `onix-core` crate.
-#[must_use]
-pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{exceeds_depth, version};
+    use super::exceeds_depth;
     use crate::Value;
     use serde_json::json;
-
-    #[test]
-    fn version_matches_manifest() {
-        assert_eq!(version(), env!("CARGO_PKG_VERSION"));
-    }
 
     #[test]
     fn exceeds_depth_delegates_to_the_core_depth_check() {

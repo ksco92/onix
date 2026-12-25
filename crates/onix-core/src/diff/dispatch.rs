@@ -16,9 +16,8 @@ use super::{
     type_change_report,
 };
 
-/// The recursive core of [`diff_with_max_depth()`](super::diff_with_max_depth): identical
-/// dispatch, carrying the path and depth accumulated so far, so nested findings get their full
-/// deep path and the recursion-depth bound can be enforced.
+/// The recursive core of [`diff_with_options()`](super::diff_with_options), tracking path and depth
+/// for full nested finding paths and `opts.max_depth` enforcement.
 ///
 /// `path` is the one buffer shared across the traversal; its segments are pushed and popped by
 /// [`scoped`].

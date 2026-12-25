@@ -12,8 +12,18 @@ use serde_json::{Map, Number, Value, json};
 fn diff(a: &Value, b: &Value) -> Result<Report, Error> {
     super::diff(&cv(a), &cv(b))
 }
-fn diff_with_max_depth(a: &Value, b: &Value, max_depth: usize) -> Result<Report, Error> {
-    super::diff_with_max_depth(&cv(a), &cv(b), max_depth)
+fn diff_compact_at_depth(a: &CValue, b: &CValue, max_depth: usize) -> Result<Report, Error> {
+    super::diff_with_options(
+        a,
+        b,
+        &super::DiffOptions {
+            max_depth,
+            ignore_order: false,
+        },
+    )
+}
+fn diff_at_depth(a: &Value, b: &Value, max_depth: usize) -> Result<Report, Error> {
+    diff_compact_at_depth(&cv(a), &cv(b), max_depth)
 }
 fn python_type_name(value: &Value) -> &'static str {
     super::python_type_name(&cv(value))
@@ -712,7 +722,7 @@ fn added_value_deeper_than_max_depth_errors_cleanly_instead_of_cloning_it() {
     let mut b = Map::new();
     b.insert("x".to_string(), deep);
 
-    let err = diff_with_max_depth(&json!({}), &Value::Object(b), 10).unwrap_err();
+    let err = diff_at_depth(&json!({}), &Value::Object(b), 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -729,7 +739,7 @@ fn removed_value_deeper_than_max_depth_errors_cleanly_instead_of_cloning_it() {
     let mut a = Map::new();
     a.insert("x".to_string(), deep);
 
-    let err = diff_with_max_depth(&Value::Object(a), &json!({}), 10).unwrap_err();
+    let err = diff_at_depth(&Value::Object(a), &json!({}), 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -754,7 +764,7 @@ fn threshold_collapse_rejects_a_deep_side_cleanly_instead_of_cloning_it_first() 
     a.insert("a".to_string(), json!(1));
     a.insert("deep".to_string(), nested_array(10, json!(1)));
 
-    let err = diff_with_max_depth(&Value::Object(a), &json!({"x": 1, "y": 2}), 5).unwrap_err();
+    let err = diff_at_depth(&Value::Object(a), &json!({"x": 1, "y": 2}), 5).unwrap_err();
 
     assert_eq!(
         err,
@@ -772,7 +782,7 @@ fn removed_value_at_root_is_checked_against_its_own_plus_one_depth_not_the_paren
     let mut a = Map::new();
     a.insert("x".to_string(), deep);
 
-    let err = diff_with_max_depth(&Value::Object(a), &json!({}), 10).unwrap_err();
+    let err = diff_at_depth(&Value::Object(a), &json!({}), 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -791,7 +801,7 @@ fn type_changed_value_deeper_than_max_depth_errors_cleanly_instead_of_cloning_it
     let mut b = Map::new();
     b.insert("x".to_string(), json!(5));
 
-    let err = diff_with_max_depth(&Value::Object(a), &Value::Object(b), 10).unwrap_err();
+    let err = diff_at_depth(&Value::Object(a), &Value::Object(b), 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -807,7 +817,7 @@ fn type_changed_deep_value_on_the_new_side_alone_errors_cleanly() {
     // Covers type_change_report's *second* check_value_depth call
     // (the `b` side) specifically: a is shallow, so only the b-side check can trip.
     let deep = nested_array(11, json!(1)); // one past the root (depth 0) budget of 10
-    let err = diff_with_max_depth(&json!(5), &deep, 10).unwrap_err();
+    let err = diff_at_depth(&json!(5), &deep, 10).unwrap_err();
     assert_eq!(
         err,
         Error::MaxDepthExceeded {
@@ -856,7 +866,7 @@ fn value_depth_full_budget_at_a_shallow_finding_is_accepted() {
     // the value gets the FULL max_depth budget: exactly max_depth deep
     // is accepted.
     let deep = nested_array(10, json!(1)); // == max_depth
-    let report = diff_with_max_depth(&deep, &json!(5), 10).unwrap();
+    let report = diff_at_depth(&deep, &json!(5), 10).unwrap();
     assert_eq!(
         report.to_json_value(),
         json!({"type_changes": {"root": {
@@ -869,7 +879,7 @@ fn value_depth_full_budget_at_a_shallow_finding_is_accepted() {
 #[test]
 fn value_depth_one_past_full_budget_at_a_shallow_finding_errors() {
     let deep = nested_array(11, json!(1)); // == max_depth + 1
-    let err = diff_with_max_depth(&deep, &json!(5), 10).unwrap_err();
+    let err = diff_at_depth(&deep, &json!(5), 10).unwrap_err();
     assert_eq!(
         err,
         Error::MaxDepthExceeded {
@@ -890,7 +900,7 @@ fn value_depth_reduced_budget_at_a_deep_finding_is_accepted_at_the_reduced_bound
     inner_b.insert("x".to_string(), deep.clone());
     let b = json!({"p": Value::Object(inner_b)});
 
-    let report = diff_with_max_depth(&a, &b, 10).unwrap();
+    let report = diff_at_depth(&a, &b, 10).unwrap();
 
     assert_eq!(
         report.to_json_value(),
@@ -910,7 +920,7 @@ fn value_depth_one_past_reduced_budget_at_a_deep_finding_errors() {
     inner_b.insert("x".to_string(), deep);
     let b = json!({"p": Value::Object(inner_b)});
 
-    let err = diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1038,7 +1048,7 @@ fn shallow_finding_with_a_value_past_the_guard_errors_cleanly() {
     b.insert("x".to_string(), deep);
     let b = Value::Object(b);
 
-    let err = diff_with_max_depth(&json!({}), &b, DEFAULT_MAX_DEPTH).unwrap_err();
+    let err = diff_at_depth(&json!({}), &b, DEFAULT_MAX_DEPTH).unwrap_err();
 
     assert_eq!(
         err,
@@ -1073,7 +1083,7 @@ fn compounding_depth_regression_max_depth_20_000_traversal_plus_deep_added_value
             b = Value::Object(b_map);
         }
 
-        let err = diff_with_max_depth(&a, &b, 20_000).unwrap_err();
+        let err = diff_at_depth(&a, &b, 20_000).unwrap_err();
 
         let expected_path = format!("root{}['added']", "['k']".repeat(depth));
         assert_eq!(
@@ -1128,7 +1138,7 @@ fn threshold_collapse_rejects_a_deep_side_on_a_constrained_stack_instead_of_cras
                 ),
             ]));
 
-            let err = super::diff_with_max_depth(&a, &b, 1).unwrap_err();
+            let err = diff_compact_at_depth(&a, &b, 1).unwrap_err();
             assert_eq!(
                 err,
                 Error::MaxDepthExceeded {
@@ -1165,7 +1175,7 @@ fn structure_exactly_at_configured_max_depth_diffs_successfully() {
     let a = nested_dict(3, json!("a"));
     let b = nested_dict(3, json!("b"));
 
-    let report = diff_with_max_depth(&a, &b, 3).unwrap();
+    let report = diff_at_depth(&a, &b, 3).unwrap();
 
     assert_eq!(
         report.to_json_value(),
@@ -1213,7 +1223,7 @@ fn mixed_dict_shared_key_recursion_steps_depth_by_one_not_by_multiplication() {
         cv(&json!("b")),
     )]));
 
-    let err = super::diff_with_max_depth(&a, &b, 0).unwrap_err();
+    let err = diff_compact_at_depth(&a, &b, 0).unwrap_err();
 
     assert_eq!(
         err,
@@ -1234,7 +1244,7 @@ fn mixed_dict_removed_key_value_is_checked_against_its_own_plus_one_depth() {
     )]));
     let b = CValue::Object(CObject::from_pairs(vec![]));
 
-    let err = super::diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_compact_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1253,7 +1263,7 @@ fn mixed_dict_added_key_value_is_checked_against_its_own_plus_one_depth() {
         cv(&nested_array(10, json!(1))), // one past the correct budget of 9
     )]));
 
-    let err = super::diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_compact_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1269,7 +1279,7 @@ fn structure_one_level_past_configured_max_depth_errors() {
     let a = nested_dict(4, json!("a"));
     let b = nested_dict(4, json!("b"));
 
-    let err = diff_with_max_depth(&a, &b, 3).unwrap_err();
+    let err = diff_at_depth(&a, &b, 3).unwrap_err();
 
     assert_eq!(
         err,
@@ -1285,7 +1295,7 @@ fn equal_inputs_deeper_than_a_tiny_configured_max_depth_still_succeed() {
     // The equal-inputs-of-any-depth guarantee holds even when max_depth
     // is far smaller than the actual nesting depth.
     let value = nested_dict(50, json!("leaf"));
-    let report = diff_with_max_depth(&value, &value.clone(), 1).unwrap();
+    let report = diff_at_depth(&value, &value.clone(), 1).unwrap();
     assert!(report.is_empty());
 }
 
@@ -1293,7 +1303,7 @@ fn equal_inputs_deeper_than_a_tiny_configured_max_depth_still_succeed() {
 fn equal_inputs_containing_a_null_leaf_use_the_equality_fast_path_even_past_max_depth() {
     // A Null leaf takes the equality fast path.
     let value = nested_dict(50, Value::Null);
-    let report = diff_with_max_depth(&value, &value.clone(), 1).unwrap();
+    let report = diff_at_depth(&value, &value.clone(), 1).unwrap();
     assert!(report.is_empty());
 }
 
@@ -1301,7 +1311,7 @@ fn equal_inputs_containing_a_null_leaf_use_the_equality_fast_path_even_past_max_
 fn equal_inputs_containing_a_bool_leaf_use_the_equality_fast_path_even_past_max_depth() {
     // A Bool leaf takes the equality fast path.
     let value = nested_dict(50, json!(true));
-    let report = diff_with_max_depth(&value, &value.clone(), 1).unwrap();
+    let report = diff_at_depth(&value, &value.clone(), 1).unwrap();
     assert!(report.is_empty());
 }
 
@@ -1323,7 +1333,7 @@ fn equal_subtree_nested_under_an_unrelated_shallow_change_still_hits_the_bound()
     b.insert("shallow".to_string(), json!(2));
     b.insert("deep".to_string(), deep_equal_b);
 
-    let err = diff_with_max_depth(&Value::Object(a), &Value::Object(b), 1).unwrap_err();
+    let err = diff_at_depth(&Value::Object(a), &Value::Object(b), 1).unwrap_err();
 
     assert_eq!(
         err,
@@ -1609,7 +1619,7 @@ fn added_tail_element_deeper_than_the_remaining_budget_errors_cleanly() {
     let a = json!([]);
     let b = json!([deep]);
 
-    let err = diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1626,7 +1636,7 @@ fn removed_tail_element_deeper_than_the_remaining_budget_errors_cleanly() {
     let a = json!([deep]);
     let b = json!([]);
 
-    let err = diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1648,7 +1658,7 @@ fn added_tail_element_at_a_non_root_path_is_accepted_at_the_reduced_budget() {
     let a = json!({"p": [1]});
     let b = json!({"p": [1, deep.clone()]});
 
-    let report = diff_with_max_depth(&a, &b, 10).unwrap();
+    let report = diff_at_depth(&a, &b, 10).unwrap();
 
     assert_eq!(
         report.to_json_value(),
@@ -1665,7 +1675,7 @@ fn added_tail_element_at_a_non_root_path_one_past_the_reduced_budget_errors() {
     let a = json!({"p": [1]});
     let b = json!({"p": [1, deep]});
 
-    let err = diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1682,7 +1692,7 @@ fn removed_tail_element_at_a_non_root_path_is_accepted_at_the_reduced_budget() {
     let a = json!({"p": [1, deep.clone()]});
     let b = json!({"p": [1]});
 
-    let report = diff_with_max_depth(&a, &b, 10).unwrap();
+    let report = diff_at_depth(&a, &b, 10).unwrap();
 
     assert_eq!(
         report.to_json_value(),
@@ -1696,7 +1706,7 @@ fn removed_tail_element_at_a_non_root_path_one_past_the_reduced_budget_errors() 
     let a = json!({"p": [1, deep]});
     let b = json!({"p": [1]});
 
-    let err = diff_with_max_depth(&a, &b, 10).unwrap_err();
+    let err = diff_at_depth(&a, &b, 10).unwrap_err();
 
     assert_eq!(
         err,
@@ -1710,7 +1720,7 @@ fn removed_tail_element_at_a_non_root_path_one_past_the_reduced_budget_errors() 
 #[test]
 fn equal_deeply_nested_lists_at_a_tiny_max_depth_still_succeed() {
     let value = nested_array(50, json!("leaf"));
-    let report = diff_with_max_depth(&value, &value.clone(), 1).unwrap();
+    let report = diff_at_depth(&value, &value.clone(), 1).unwrap();
     assert!(report.is_empty());
 }
 
@@ -1733,7 +1743,7 @@ fn lcs_tie_break_positional_candidate_hits_the_depth_bound_at_the_root() {
     let a = json!([1.0, 2]);
     let b = json!([2, 1]);
 
-    let err = diff_with_max_depth(&a, &b, 0).unwrap_err();
+    let err = diff_at_depth(&a, &b, 0).unwrap_err();
 
     assert_eq!(
         err,
@@ -1750,7 +1760,7 @@ fn lcs_replace_pair_itself_hits_the_depth_bound_not_via_the_positional_fallback(
     let a = json!([1, 2, 3]);
     let b = json!([1, 5, 3]);
 
-    let err = diff_with_max_depth(&a, &b, 0).unwrap_err();
+    let err = diff_at_depth(&a, &b, 0).unwrap_err();
 
     assert_eq!(
         err,
@@ -1771,7 +1781,7 @@ fn lcs_tie_break_positional_candidate_succeeds_at_a_sufficient_max_depth() {
     let a = json!([1.0, 2]);
     let b = json!([2, 1]);
 
-    let report = diff_with_max_depth(&a, &b, 1).unwrap();
+    let report = diff_at_depth(&a, &b, 1).unwrap();
 
     assert_eq!(
         report.to_json_value(),
@@ -1961,7 +1971,7 @@ fn a_dict_value_that_is_a_too_deep_tuple_errors_instead_of_being_cloned() {
         ObjectKey::Str(crate::value::Key::Utf8(std::sync::Arc::from("a"))),
         deep,
     )]));
-    let error = super::diff_with_max_depth(&cv(&json!({})), &b, 4).unwrap_err();
+    let error = diff_compact_at_depth(&cv(&json!({})), &b, 4).unwrap_err();
     assert!(matches!(error, Error::MaxDepthExceeded { .. }));
 }
 
@@ -2659,9 +2669,9 @@ fn a_too_deep_set_item_reports_max_depth_exceeded() {
 
     // The item sits one level under the set, so at `max_depth == 3` its own
     // nesting may reach 2 but not 3.
-    assert!(super::diff_with_max_depth(&deep(2), &cset(&[json!(9)]), 3).is_ok());
+    assert!(diff_compact_at_depth(&deep(2), &cset(&[json!(9)]), 3).is_ok());
     assert!(matches!(
-        super::diff_with_max_depth(&deep(3), &cset(&[json!(9)]), 3),
+        diff_compact_at_depth(&deep(3), &cset(&[json!(9)]), 3),
         Err(Error::MaxDepthExceeded { .. })
     ));
 }
@@ -3075,7 +3085,7 @@ fn merging_a_finding_at_every_level_of_a_deep_chain_moves_each_finding_a_few_tim
             value
         };
         crate::report::MERGE_MOVES.with(|moves| moves.set(0));
-        let report = diff_with_max_depth(&chain(0), &chain(1), 5000).unwrap();
+        let report = diff_at_depth(&chain(0), &chain(1), 5000).unwrap();
         let moves = crate::report::MERGE_MOVES.with(std::cell::Cell::get);
         assert_eq!(report.finding_count(), 1000);
         assert!(moves < 20 * 1000, "{moves} findings moved");

@@ -1,8 +1,8 @@
 //! The public API surface: [`DiffOptions`], [`DEFAULT_MAX_DEPTH`], and the
-//! four entry points ([`diff()`], [`diff_with_options()`],
-//! [`diff_with_max_depth()`], [`diff_with_resolver()`]) — all thin wrappers
-//! around `super::dispatch`'s recursive [`super::diff_at`], differing in how
-//! much of [`DiffOptions`] the caller controls and whether tokens resolve.
+//! three entry points ([`diff()`], [`diff_with_options()`],
+//! [`diff_with_resolver()`]) — all thin wrappers around `super::dispatch`'s
+//! recursive [`super::diff_at`], differing in how much of [`DiffOptions`] the
+//! caller controls and whether tokens resolve.
 
 use crate::value::Value;
 
@@ -40,7 +40,7 @@ impl Default for DiffOptions {
 ///
 /// # Errors
 ///
-/// Same as [`diff_with_max_depth`] at [`DEFAULT_MAX_DEPTH`].
+/// Same as [`diff_with_options`] with [`DiffOptions::default()`].
 ///
 /// # Examples
 ///
@@ -57,14 +57,16 @@ impl Default for DiffOptions {
 /// );
 /// ```
 pub fn diff(a: &Value, b: &Value) -> Result<Report, Error> {
-    diff_with_max_depth(a, b, DEFAULT_MAX_DEPTH)
+    diff_with_options(a, b, &DiffOptions::default())
 }
-/// Diffs two JSON-shaped values with a caller-chosen [`DiffOptions`]; see
-/// `crate::ignore_order` when `opts.ignore_order` is `true`.
+/// Diffs two JSON-shaped values with a caller-chosen [`DiffOptions`]:
+/// `max_depth` bounds path plus finding-value depth (`docs/design/depth-budget.md`,
+/// "Depth and value budget"), and `ignore_order` selects hash pairing (`crate::ignore_order`).
 ///
 /// # Errors
 ///
-/// Same as [`diff_with_max_depth`] at `opts.max_depth`.
+/// [`Error::MaxDepthExceeded`] when `opts.max_depth` is exceeded;
+/// [`Error::DateTimeOutOfRange`] for compared datetimes with no UTC form.
 ///
 /// # Examples
 ///
@@ -150,40 +152,4 @@ pub(crate) fn diff_with_options_memo(
         report.merge_mutual_add_removes();
         report
     })
-}
-/// Diffs like [`diff()`] with a caller-chosen recursion-depth bound; path
-/// depth plus finding-value depth share it. See `docs/design/depth-budget.md`,
-/// "Depth and value budget".
-///
-/// # Errors
-///
-/// [`Error::MaxDepthExceeded`] when the bound is exceeded;
-/// [`Error::DateTimeOutOfRange`] for compared datetimes with no UTC form.
-///
-/// # Examples
-///
-/// ```
-/// use onix_core::Value;
-/// use onix_core::diff::diff_with_max_depth;
-/// use serde_json::json;
-///
-/// // A tiny bound is enough for a shallow diff.
-/// let report =
-///     diff_with_max_depth(&Value::from(json!({"a": 1})), &Value::from(json!({"a": 2})), 3).unwrap();
-/// assert!(!report.is_empty());
-///
-/// // Equal inputs never hit the bound, no matter how deep.
-/// let deep = Value::from(json!({"a": {"b": {"c": {"d": {"e": 1}}}}}));
-/// let report = diff_with_max_depth(&deep, &deep, 1).unwrap();
-/// assert!(report.is_empty());
-/// ```
-pub fn diff_with_max_depth(a: &Value, b: &Value, max_depth: usize) -> Result<Report, Error> {
-    diff_with_options(
-        a,
-        b,
-        &DiffOptions {
-            max_depth,
-            ignore_order: false,
-        },
-    )
 }
