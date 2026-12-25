@@ -12,6 +12,12 @@ allow = [
     "CC0-1.0",
 ]
 
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "transitive via arrow-array 59.3.0 / arrow-cast 59.3.0 / pyo3 0.29.2 / pyo3-arrow 0.19.0; no upstream safe upgrade available" },
+    { id = "RUSTSEC-2026-0555", reason = "transitive via arrow-array 59.3.0 / pyo3 0.29.2 / pyo3-arrow 0.19.0; no upstream safe upgrade available" },
+]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

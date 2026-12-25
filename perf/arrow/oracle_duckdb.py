@@ -296,7 +296,7 @@ def _write_cells_changed(
         """,
     )
 
-    return con.sql(f"SELECT COUNT(*) FROM read_parquet({_quote_literal(str(out_path))})").fetchone()[0]
+    return con.sql(f"SELECT COUNT(*) FROM read_parquet({_quote_literal(str(out_path))})").limit(1).fetchall()[0][0]
 
 
 ##############################################
@@ -378,7 +378,7 @@ def run(left: Path, right: Path, key_columns: list[str], out_dir: Path) -> dict[
             COALESCE(SUM(CASE WHEN {null_key_predicate} THEN 1 ELSE 0 END), 0) AS null_keys
         FROM key_summary
         """,
-    ).fetchone()
+    ).limit(1).fetchall()[0]
 
     con.close()
 
