@@ -31,9 +31,10 @@ coverage).
 
 ## What is deterministic, and what the tool classifies unreliably
 
-`make mutants` enumerates a deterministic 2109 mutants (1491 in `onix-core`,
-of which `hash.rs` has 42, `memo.rs` 25, `lcs.rs` 191; 20 in `onix-cli`; 598
-in `onix-arrow`), plus 36 in `crates/onix-arrow/src/profile.rs` under
+At `cc11d15` (`85956c7` sources with `.cargo/mutants.toml`), `make mutants`
+enumerated a deterministic 2109 mutants (1491 in `onix-core`, of which
+`hash.rs` has 42, `memo.rs` 25, `lcs.rs` 191; 20 in `onix-cli`; 598 in
+`onix-arrow`), plus 36 in `crates/onix-arrow/src/profile.rs` under
 `--features profile` (2145 total, 634 in `onix-arrow`; see `CONTRIBUTING.md`,
 "Mutation testing"). The classification table below is from the prior
 2145-mutant run (see Environment): 1790 caught, 246 unviable, 49 timeout, 60

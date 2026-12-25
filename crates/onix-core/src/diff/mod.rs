@@ -15,8 +15,8 @@ mod set;
 mod tests;
 
 pub use options::{
-    DEFAULT_MAX_DEPTH, DiffOptions, Resolution, Resolver, diff, diff_with_max_depth,
-    diff_with_options, diff_with_resolver,
+    DEFAULT_MAX_DEPTH, DiffOptions, Resolution, Resolver, diff, diff_with_options,
+    diff_with_resolver,
 };
 
 pub(crate) use array::array_diff;
