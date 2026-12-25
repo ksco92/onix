@@ -402,6 +402,17 @@ def test_unicode_column_names() -> None:
     assert record["change"] == "type_changed"
 
 
+def test_embedded_nul_in_column_name_truncates_at_nul() -> None:
+    """A column name with an embedded NUL byte arrives truncated at the NUL through the Arrow C Data Interface."""
+    left = _keyed({})
+    right = _keyed({"col\x00hidden": pa.array([1], pa.int64())})
+    diff = diff_tables(left, right, key=["id"])
+
+    (record,) = diff.schema
+    assert record["column"] == "col"
+    assert record["change"] == "added"
+
+
 # Boundary tests
 
 
@@ -700,8 +711,7 @@ _BLOCK_PYARROW_IMPORT = textwrap.dedent(
     """
 )
 
-# Shared closing check: pyarrow really is unimportable, so the test above
-# proved something about the blocked state rather than an accidental import.
+# Shared closing check: pyarrow stayed unimportable (not accidentally imported).
 _ASSERT_PYARROW_UNIMPORTABLE = textwrap.dedent(
     """
     try:
