@@ -118,13 +118,9 @@ fn parse_diff_args_accepts_ignore_order_flag() {
 #[test]
 fn read_json_file_parses_valid_json() {
     let path = write_temp_file("valid.json", r#"{"a": 1}"#);
-    assert_eq!(
-        read_json_file(path.to_str().unwrap()),
-        Ok((
-            r#"{"a": 1}"#.to_string(),
-            onix_core::Value::from(serde_json::json!({"a": 1})),
-        ))
-    );
+    let (value, parse_elapsed) = read_json_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(value, onix_core::Value::from(serde_json::json!({"a": 1})));
+    assert!(parse_elapsed.as_nanos() > 0);
 }
 
 #[test]
@@ -296,7 +292,7 @@ fn run_diff_timing_flag_emits_parse_and_diff_ns_on_stderr_and_clean_stdout_json(
         r#"{"values_changed":{"root['x']":{"new_value":2,"old_value":1}}}"#
     );
     let timing: serde_json::Value = serde_json::from_str(stderr.trim_end()).unwrap();
-    assert!(timing.get("parse_ns").is_some());
+    assert!(timing["parse_ns"].as_u64().is_some_and(|n| n > 0));
     assert!(timing.get("diff_ns").is_some());
 }
 
