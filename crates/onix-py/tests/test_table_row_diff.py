@@ -619,11 +619,9 @@ def _stack(base: pa.Table, copies: int) -> pa.Table:
 @pytest.mark.parametrize("threads", [2, 18, None])
 def test_thread_invariance_boundary_shapes(threads: int | None) -> None:
     """Boundary shapes diff byte-identically at threads=1 (sequential) and at
-    2/18/default (resident parallel; streaming parity is covered by
-    test_one_shot_streams_match_in_memory_tables): every cell changed,
-    asymmetric sides, one changed row in the last batch, and duplicate keys
-    straddling batches. Each shape is stacked past the 50,000-row gate so the
-    parallel cell path runs."""
+    2/18/default (resident parallel): every cell changed, asymmetric sides, one
+    changed row in the last batch, and duplicate keys straddling batches. Each
+    shape is stacked past the 50,000-row gate so the parallel cell path runs."""
     unit = pa.table(
         {
             "id": pa.array([1, 2, 3, 4, 4, 5], pa.int64()),

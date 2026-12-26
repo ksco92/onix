@@ -192,6 +192,8 @@ fn plan_resident_columns(
         let right_dt = leaf_type(raw_right_dt);
         let type_change = is_type_change(left_dt, right_dt);
         let compare = if kernel_comparable(raw_left_dt, raw_right_dt) {
+            #[cfg(test)]
+            CELL_RESIDENT_DIRECT_COLS.with(|count| count.set(count.get() + 1));
             ResidentCompare::Direct
         } else {
             ResidentCompare::PerCell
@@ -675,14 +677,6 @@ pub(crate) fn diff_cells_resident(
     );
     let order = column_rank_order(ctx.left_schema, ctx.common_values)?;
     let plans = plan_resident_columns(left, right, ctx, &order);
-    #[cfg(test)]
-    {
-        let direct = plans
-            .iter()
-            .filter(|p| matches!(p.compare, ResidentCompare::Direct))
-            .count();
-        CELL_RESIDENT_DIRECT_COLS.with(|count| count.set(count.get() + direct));
-    }
     let pairs: Vec<RowPair> = changed_ats
         .iter()
         .map(|&(la, ra)| {
@@ -1312,5 +1306,53 @@ mod tests {
         assert_eq!(cell_resident_passes(), res_before + 1);
         assert_eq!(cell_resident_direct_cols(), direct_before);
         assert_eq!(par.cells_changed(), seq.cells_changed());
+    }
+
+    #[test]
+    fn resident_direct_one_sided_nulls_with_zero_backing_slot_match_sequential() {
+        let sch = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let with_null = MemoryInput::new(
+            sch.clone(),
+            vec![
+                RecordBatch::try_new(
+                    sch.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(vec![1, 2])),
+                        Arc::new(Int64Array::from(vec![None, Some(10)])),
+                    ],
+                )
+                .unwrap(),
+            ],
+        );
+        let no_null = MemoryInput::new(
+            sch.clone(),
+            vec![
+                RecordBatch::try_new(
+                    sch,
+                    vec![
+                        Arc::new(Int64Array::from(vec![1, 2])),
+                        Arc::new(Int64Array::from(vec![Some(0), Some(10)])),
+                    ],
+                )
+                .unwrap(),
+            ],
+        );
+        let opts_seq = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let opts_par = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        crate::row_diff::set_min_parallel_rows_override(Some(0));
+        for (l, r) in [(&with_null, &no_null), (&no_null, &with_null)] {
+            let seq = diff_tables(l, r, &opts_seq).unwrap();
+            let par = diff_tables(l, r, &opts_par).unwrap();
+            assert_eq!(par.cells_changed(), seq.cells_changed());
+            assert_eq!(par.summary().cells_changed, 1);
+        }
+        crate::row_diff::set_min_parallel_rows_override(None);
     }
 }
