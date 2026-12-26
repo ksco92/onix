@@ -254,6 +254,92 @@ def test_arrow_table_and_ephemeral_inputs() -> None:
     assert mixed.summary()["rows_added"] == 1
     assert mixed.summary()["rows_removed"] == 1
     assert mixed.summary()["rows_changed"] == 1
+    assert pa.table(mixed.rows_removed()).column("id").to_pylist() == [1]
+    assert pa.table(mixed.rows_added()).column("id").to_pylist() == [3]
+    assert pa.table(mixed.cells_changed()).to_pylist() == [
+        {"id": 2, "column": "v", "old_value": "20", "new_value": "21", "change": "value_changed"},
+    ]
+
+
+def test_resident_inputs_bypass_spool_while_one_shot_streams_spool(tmp_path: object) -> None:
+    """Resident tables and __arrow_c_array__-only inputs never open a temp spool; one-shot streams do."""
+    bad_tmp = os.path.join(str(tmp_path), "does-not-exist", "nested")
+    result = _run_isolated(
+        """
+        import pandas as pd
+        import polars as pl
+        import pyarrow as pa
+        import duckdb
+        from deepdiff_rs import diff_tables
+
+        left_pa = pa.table({"id": pa.array([1, 2], pa.int64()), "v": pa.array([10, 20], pa.int64())})
+        right_pa = pa.table({"id": pa.array([2, 3], pa.int64()), "v": pa.array([21, 30], pa.int64())})
+        left_rb = pa.record_batch({"id": pa.array([1, 2], pa.int64()), "v": pa.array([10, 20], pa.int64())})
+        right_rb = pa.record_batch({"id": pa.array([2, 3], pa.int64()), "v": pa.array([21, 30], pa.int64())})
+        left_pl = pl.DataFrame({"id": [1, 2], "v": [10, 20]})
+        right_pl = pl.DataFrame({"id": [2, 3], "v": [21, 30]})
+        left_struct = pa.StructArray.from_arrays(
+            [pa.array([1, 2], pa.int64()), pa.array([10, 20], pa.int64())],
+            names=["id", "v"],
+        )
+        right_struct = pa.StructArray.from_arrays(
+            [pa.array([2, 3], pa.int64()), pa.array([21, 30], pa.int64())],
+            names=["id", "v"],
+        )
+        # ArrowTable produced by an earlier diff_tables call also stays resident.
+        arrow_left = diff_tables(
+            pa.schema(left_pa.schema).empty_table(), left_pa, key=["id"]
+        ).rows_added()
+        arrow_right = diff_tables(
+            pa.schema(right_pa.schema).empty_table(), right_pa, key=["id"]
+        ).rows_added()
+
+        resident_pairs = [
+            ("pa.Table", left_pa, right_pa),
+            ("pa.RecordBatch", left_rb, right_rb),
+            ("pl.DataFrame", left_pl, right_pl),
+            ("pa.StructArray", left_struct, right_struct),
+            ("ArrowTable", arrow_left, arrow_right),
+        ]
+        left_pd = pd.DataFrame({"id": [1, 2], "v": [10, 20]})
+        right_pd = pd.DataFrame({"id": [2, 3], "v": [21, 30]})
+        if hasattr(left_pd, "__arrow_c_stream__"):
+            resident_pairs.append(("pd.DataFrame", left_pd, right_pd))
+
+        for label, left_src, right_src in resident_pairs:
+            d = diff_tables(left_src, right_src, key=["id"])
+            assert d.summary()["rows_changed"] == 1, label
+
+        class CustomStream:
+            def __init__(self, table: pa.Table) -> None:
+                self._table = table
+
+            def __arrow_c_stream__(self, requested_schema=None):
+                return self._table.__arrow_c_stream__(requested_schema)
+
+        stream_pairs = [
+            (
+                "RecordBatchReader",
+                pa.RecordBatchReader.from_batches(left_pa.schema, left_pa.to_batches()),
+                right_pa,
+            ),
+            ("duckdb", duckdb.from_arrow(left_pa), right_pa),
+            ("custom_stream", CustomStream(left_pa), right_pa),
+        ]
+        for label, left_src, right_src in stream_pairs:
+            try:
+                diff_tables(left_src, right_src, key=["id"])
+            except ValueError as exc:
+                assert "TMPDIR" in str(exc), (label, str(exc))
+            else:
+                raise AssertionError(f"{label} should have failed spooling to nonexistent TMPDIR")
+
+        print("OK")
+        """,
+        env={"TMPDIR": bad_tmp, "TMP": bad_tmp, "TEMP": bad_tmp},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().endswith("OK")
 
 
 def test_one_shot_streams_match_in_memory_tables() -> None:
@@ -300,7 +386,6 @@ def test_one_shot_streams_match_in_memory_tables() -> None:
     members = ("rows_added", "rows_removed", "cells_changed", "duplicate_keys")
     for threads in (1, 4):
         sources = [
-            ("pyarrow", left_table, right_table),
             ("polars", left_pl, right_pl),
             (
                 "reader",
@@ -309,6 +394,8 @@ def test_one_shot_streams_match_in_memory_tables() -> None:
             ),
             ("duckdb", duckdb.from_arrow(left_table), duckdb.from_arrow(right_table)),
         ]
+        if threads != 1:
+            sources.insert(0, ("pyarrow", left_table, right_table))
         for label, left_src, right_src in sources:
             other = diff_tables(left_src, right_src, key=["id"], threads=threads)
             assert other.summary() == baseline.summary(), (label, threads)

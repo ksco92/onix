@@ -660,19 +660,26 @@ def test_thread_count_preserves_duplicate_and_null_key_output() -> None:
 
 
 def test_single_chunk_polars_dataframe_matches_across_threads() -> None:
-    """A single-chunk 70k-row polars DataFrame diffs byte-identically at threads=1 and 4."""
-    n = 70_000
+    """A single-chunk 100k-row polars DataFrame with view and nested-view columns diffs byte-identically at threads=1 and 4."""
+    n = 100_000
     left_ids = list(range(n))
-    left_ids[10] = 100_001
+    left_ids[10] = 200_001
     left_ids[32_768] = 32_767
     right_ids = list(range(n))
-    right_ids[10] = 200_001
+    right_ids[10] = 300_001
     right_ids[65_536] = 65_535
     left_vals = [i * 10 for i in range(n)]
     right_vals = [i * 10 + (1 if i % 1_000 == 0 else 0) for i in range(n)]
-    schema = {"id": pl.Int64, "v": pl.Int64}
-    left = pl.DataFrame({"id": left_ids, "v": left_vals}, schema=schema)
-    right = pl.DataFrame({"id": right_ids, "v": right_vals}, schema=schema)
+    labels = [f"polars-view-payload-{i:08d}" for i in range(n)]
+    nested = [{"label": f"nested-view-payload-{i:08d}"} for i in range(n)]
+    schema = {
+        "id": pl.Int64,
+        "v": pl.Int64,
+        "s": pl.String,
+        "st": pl.Struct({"label": pl.String}),
+    }
+    left = pl.DataFrame({"id": left_ids, "v": left_vals, "s": labels, "st": nested}, schema=schema)
+    right = pl.DataFrame({"id": right_ids, "v": right_vals, "s": labels, "st": nested}, schema=schema)
     assert left.n_chunks() == 1
     assert right.n_chunks() == 1
 
@@ -681,7 +688,7 @@ def test_single_chunk_polars_dataframe_matches_across_threads() -> None:
     assert single.summary()["rows_added"] == 2
     assert single.summary()["rows_removed"] == 2
     assert single.summary()["duplicate_keys"] == 2
-    assert single.summary()["rows_changed"] == 70
+    assert single.summary()["rows_changed"] == 100
     assert parallel.summary() == single.summary()
     assert all(
         _member_ipc(parallel, member) == _member_ipc(single, member)
@@ -690,45 +697,52 @@ def test_single_chunk_polars_dataframe_matches_across_threads() -> None:
 
 
 def test_diff_tables_releases_gil() -> None:
-    """A sibling Python thread advances while diff_tables executes its row diff."""
-    n = 100_000
+    """A sibling Python heartbeat thread keeps waking throughout the middle of diff_tables."""
+    n = 250_000
     left = pa.table(
         {
             "id": pa.array(range(n), pa.int64()),
             "v": pa.array(range(n), pa.int64()),
-            "s": pa.array([f"left-{i}" for i in range(n)], pa.string()),
+            "s": pa.array([f"left-payload-{i:08d}" for i in range(n)], pa.string()),
         },
     )
     right = pa.table(
         {
             "id": pa.array(range(n), pa.int64()),
             "v": pa.array(range(1, n + 1), pa.int64()),
-            "s": pa.array([f"right-{i}" for i in range(n)], pa.string()),
+            "s": pa.array([f"right-payload-{i:08d}" for i in range(n)], pa.string()),
         },
     )
     ready = threading.Event()
     stop = threading.Event()
-    ticks = 0
+    stamps: list[float] = []
 
-    def spin() -> None:
-        nonlocal ticks
+    def heartbeat() -> None:
         ready.set()
         while not stop.is_set():
-            ticks += 1
+            stamps.append(time_module.perf_counter())
+            time_module.sleep(0.002)
 
-    worker = threading.Thread(target=spin)
+    worker = threading.Thread(target=heartbeat)
     worker.start()
     try:
         assert ready.wait(timeout=5.0)
-        before = ticks
+        start = time_module.perf_counter()
         diff = diff_tables(left, right, key=["id"], threads=1)
-        after = ticks
+        end = time_module.perf_counter()
     finally:
         stop.set()
         worker.join(timeout=5.0)
 
+    elapsed = end - start
     assert diff.summary()["rows_changed"] == n
-    assert after > before
+    assert elapsed >= 0.05, f"diff finished too fast ({elapsed:.4f}s) to test GIL release"
+    during = [t for t in stamps if start <= t <= end]
+    interior = [t for t in during if start + 0.2 * elapsed <= t <= end - 0.2 * elapsed]
+    points = [start, *during, end]
+    max_gap = max(b - a for a, b in zip(points, points[1:]))
+    assert len(interior) >= 3, f"sibling thread starved during diff ({len(interior)} interior ticks in {elapsed:.3f}s)"
+    assert max_gap < 0.6 * elapsed, f"sibling thread blocked for {max_gap:.3f}s of {elapsed:.3f}s diff"
 
 
 @pytest.mark.parametrize("threads", [0, -1, -8])

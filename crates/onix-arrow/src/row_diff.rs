@@ -1599,25 +1599,34 @@ fn owned_batch(batch: RecordBatch, source_rows: usize) -> Result<RecordBatch, Ta
     unshared_batch(batch)
 }
 
-/// `batch` with each column passed through [`unshared`], whatever its share of
-/// the source.
-fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
+/// Rebuilds `batch` with each column passed through `map`, returning `batch`
+/// unchanged when every column returns `None`.
+fn map_batch_columns(
+    batch: RecordBatch,
+    mut map: impl FnMut(&ArrayRef) -> Result<Option<ArrayRef>, TableDiffError>,
+) -> Result<RecordBatch, TableDiffError> {
     let mut columns = Vec::with_capacity(batch.num_columns());
-    let mut copied = false;
+    let mut changed = false;
     for column in batch.columns() {
-        match unshared(column)? {
-            Some(owned) => {
-                copied = true;
-                columns.push(owned);
+        match map(column)? {
+            Some(mapped) => {
+                changed = true;
+                columns.push(mapped);
             }
             None => columns.push(column.clone()),
         }
     }
-    if !copied {
+    if !changed {
         return Ok(batch);
     }
     let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
     RecordBatch::try_new_with_options(batch.schema(), columns, &options).map_err(|e| read_error(&e))
+}
+
+/// `batch` with each column passed through [`unshared`], whatever its share of
+/// the source.
+fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
+    map_batch_columns(batch, unshared)
 }
 
 /// A copy of `array` in which every buffer that is a slice of a much larger
@@ -1841,29 +1850,44 @@ fn dup_key_batch(
     )
 }
 
-/// Compacts `Utf8View` and `BinaryView` variadic buffers so output IPC bytes
-/// are independent of input batch chunking and drop unreferenced source bytes.
-fn compact_view_columns(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    let mut changed = false;
-    for column in batch.columns() {
-        match column.data_type() {
-            DataType::Utf8View => {
-                changed = true;
-                columns.push(Arc::new(column.as_string_view().gc()) as ArrayRef);
+/// Compacts `Utf8View` and `BinaryView` variadic buffers recursively, returning
+/// `None` when `array` contains no view buffers. Recurses once per nesting
+/// level, which the schema check bounds at [`crate::MAX_NESTING_DEPTH`].
+fn compact_view_array(array: &ArrayRef) -> Result<Option<ArrayRef>, TableDiffError> {
+    match array.data_type() {
+        DataType::Utf8View => Ok(Some(Arc::new(array.as_string_view().gc()) as ArrayRef)),
+        DataType::BinaryView => Ok(Some(Arc::new(array.as_binary_view().gc()) as ArrayRef)),
+        _ => {
+            let data = array.to_data();
+            let mut changed = false;
+            let mut children = Vec::with_capacity(data.child_data().len());
+            for child in data.child_data() {
+                match compact_view_array(&arrow_array::make_array(child.clone()))? {
+                    Some(compacted) => {
+                        changed = true;
+                        children.push(compacted.to_data());
+                    }
+                    None => children.push(child.clone()),
+                }
             }
-            DataType::BinaryView => {
-                changed = true;
-                columns.push(Arc::new(column.as_binary_view().gc()) as ArrayRef);
+            if !changed {
+                return Ok(None);
             }
-            _ => columns.push(column.clone()),
+            let rebuilt = data
+                .into_builder()
+                .child_data(children)
+                .build()
+                .map_err(|e| read_error(&e))?;
+            Ok(Some(arrow_array::make_array(rebuilt)))
         }
     }
-    if !changed {
-        return Ok(batch);
-    }
-    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    RecordBatch::try_new_with_options(batch.schema(), columns, &options).map_err(|e| read_error(&e))
+}
+
+/// Compacts `Utf8View` and `BinaryView` variadic buffers (including inside
+/// nested containers) so output IPC bytes are independent of input batch
+/// chunking and drop unreferenced source bytes.
+fn compact_view_columns(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
+    map_batch_columns(batch, compact_view_array)
 }
 
 /// Concatenates batches into one, or returns an empty batch of `schema` when
@@ -8417,36 +8441,74 @@ mod fused_tests {
 
     #[test]
     fn single_large_batch_matches_sequential_across_chunk_boundaries() {
-        let n = 70_000usize;
-        assert!(n > super::PARALLEL_CHUNK_ROWS * 2);
+        let chunk = super::PARALLEL_CHUNK_ROWS;
+        let n = 100_000usize;
+        assert!(n > chunk * 3);
         let mut left_ids: Vec<i64> = (0..n).map(|i| i64::try_from(i).unwrap()).collect();
         let mut right_ids = left_ids.clone();
-        // Duplicates straddle both chunk boundaries (32_767/32_768 and 65_535/65_536).
-        left_ids[10] = 100_001;
-        left_ids[32_768] = 32_767;
-        right_ids[10] = 200_001;
-        right_ids[65_536] = 65_535;
+        // Duplicates straddle the first two chunk boundaries; removed/added rows span chunks.
+        left_ids[10] = 200_001;
+        left_ids[chunk] = i64::try_from(chunk - 1).unwrap();
+        right_ids[10] = 300_001;
+        right_ids[chunk * 2] = i64::try_from(chunk * 2 - 1).unwrap();
         let left_vals: Vec<i64> = (0..n).map(|i| i64::try_from(i * 10).unwrap()).collect();
         let right_vals: Vec<i64> = (0..n)
             .map(|i| i64::try_from(i * 10 + usize::from(i % 1_000 == 0)).unwrap())
             .collect();
+        let struct_fields =
+            arrow_schema::Fields::from(vec![Field::new("label", DataType::Utf8View, false)]);
+        let list_field = Arc::new(Field::new("item", DataType::Utf8View, false));
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
+            Field::new("sv", DataType::Utf8View, false),
+            Field::new("bv", DataType::BinaryView, false),
+            Field::new("st", DataType::Struct(struct_fields.clone()), false),
+            Field::new("ls", DataType::List(list_field.clone()), false),
         ]));
-        let make_input = |ids: Vec<i64>, vals: Vec<i64>| {
+        let make_input = |ids: Vec<i64>, vals: Vec<i64>, tag: &str| {
+            let sv: StringViewArray = (0..n)
+                .map(|i| Some(format!("{tag}-sv-{i:08}-payload")))
+                .collect();
+            let bv: arrow_array::BinaryViewArray = (0..n)
+                .map(|i| Some(format!("{tag}-bv-{i:08}-payload").into_bytes()))
+                .collect();
+            let st_inner: StringViewArray = (0..n)
+                .map(|i| Some(format!("{tag}-st-{i:08}-payload")))
+                .collect();
+            let st = arrow_array::StructArray::new(
+                struct_fields.clone(),
+                vec![Arc::new(st_inner) as ArrayRef],
+                None,
+            );
+            let ls_values: StringViewArray = (0..n)
+                .map(|i| Some(format!("{tag}-ls-{i:08}-payload")))
+                .collect();
+            let offsets = arrow_buffer::OffsetBuffer::new(
+                (0..=n).map(|i| i32::try_from(i).unwrap()).collect(),
+            );
+            let ls = arrow_array::ListArray::new(
+                list_field.clone(),
+                offsets,
+                Arc::new(ls_values) as ArrayRef,
+                None,
+            );
             let batch = RecordBatch::try_new(
                 schema.clone(),
                 vec![
                     Arc::new(Int64Array::from(ids)) as ArrayRef,
                     Arc::new(Int64Array::from(vals)) as ArrayRef,
+                    Arc::new(sv) as ArrayRef,
+                    Arc::new(bv) as ArrayRef,
+                    Arc::new(st) as ArrayRef,
+                    Arc::new(ls) as ArrayRef,
                 ],
             )
             .unwrap();
             MemoryInput::new(schema.clone(), vec![batch])
         };
-        let left = make_input(left_ids, left_vals);
-        let right = make_input(right_ids, right_vals);
+        let left = make_input(left_ids, left_vals, "same");
+        let right = make_input(right_ids, right_vals, "same");
 
         let sequential = super::diff_rows(
             &left,
@@ -8478,7 +8540,7 @@ mod fused_tests {
                 sequential.counts.duplicate_keys,
                 sequential.counts.rows_changed,
             ),
-            (2, 2, 2, 70)
+            (2, 2, 2, 100)
         );
         assert_eq!(parallel, sequential);
         assert_eq!(output_bytes(&parallel), output_bytes(&sequential));
@@ -8576,49 +8638,100 @@ mod fused_tests {
     #[test]
     fn concat_or_empty_compacts_view_variadic_buffers() {
         use arrow_array::cast::AsArray;
+        let struct_fields =
+            arrow_schema::Fields::from(vec![Field::new("nested_s", DataType::Utf8View, false)]);
+        let list_field = Arc::new(Field::new("item", DataType::Utf8View, false));
         let schema = Arc::new(Schema::new(vec![
             Field::new("s", DataType::Utf8View, false),
             Field::new("b", DataType::BinaryView, false),
+            Field::new("st", DataType::Struct(struct_fields.clone()), false),
+            Field::new("ls", DataType::List(list_field.clone()), false),
         ]));
         let strings: StringViewArray = (0..200).map(|i| Some(long("view", i))).collect();
         let bins: arrow_array::BinaryViewArray = (0..200)
             .map(|i| Some(long("bin", i).into_bytes()))
             .collect();
+        let st_strings: StringViewArray = (0..200).map(|i| Some(long("struct", i))).collect();
+        let st = arrow_array::StructArray::new(
+            struct_fields,
+            vec![Arc::new(st_strings) as ArrayRef],
+            None,
+        );
+        let ls_strings: StringViewArray = (0..200).map(|i| Some(long("list", i))).collect();
+        let offsets = arrow_buffer::OffsetBuffer::new((0..=200i32).collect());
+        let ls = arrow_array::ListArray::new(
+            list_field,
+            offsets,
+            Arc::new(ls_strings) as ArrayRef,
+            None,
+        );
         let full = RecordBatch::try_new(
             schema.clone(),
-            vec![Arc::new(strings) as ArrayRef, Arc::new(bins) as ArrayRef],
+            vec![
+                Arc::new(strings) as ArrayRef,
+                Arc::new(bins) as ArrayRef,
+                Arc::new(st) as ArrayRef,
+                Arc::new(ls) as ArrayRef,
+            ],
         )
         .unwrap();
-        let whole = super::concat_or_empty(&schema, &[full.slice(0, 1)]).unwrap();
+
+        let mask = BooleanArray::from((0..200).map(|i| i == 0 || i == 100).collect::<Vec<_>>());
+        let unsplit_filtered = arrow_select::filter::filter_record_batch(&full, &mask).unwrap();
+        let unsplit = super::concat_or_empty(&schema, &[unsplit_filtered]).unwrap();
         let split =
             super::concat_or_empty(&schema, &[full.slice(0, 1), full.slice(100, 1)]).unwrap();
-        let s_bytes: usize = whole
-            .column(0)
-            .as_string_view()
-            .data_buffers()
-            .iter()
-            .map(arrow_buffer::Buffer::len)
-            .sum();
-        let b_bytes: usize = whole
-            .column(1)
-            .as_binary_view()
-            .data_buffers()
-            .iter()
-            .map(arrow_buffer::Buffer::len)
-            .sum();
-        assert!(s_bytes < 512, "utf8_view compacted: {s_bytes}");
-        assert!(b_bytes < 512, "binary_view compacted: {b_bytes}");
-        let split_s_bytes: usize = split
-            .column(0)
-            .as_string_view()
-            .data_buffers()
-            .iter()
-            .map(arrow_buffer::Buffer::len)
-            .sum();
-        assert!(
-            split_s_bytes < 1024,
-            "split utf8_view compacted: {split_s_bytes}"
-        );
+
+        let view_bytes = |buffers: &[arrow_buffer::Buffer]| -> usize {
+            buffers.iter().map(arrow_buffer::Buffer::len).sum()
+        };
+        for (label, batch) in [("unsplit", &unsplit), ("split", &split)] {
+            let utf8_bytes = view_bytes(batch.column(0).as_string_view().data_buffers());
+            let bin_bytes = view_bytes(batch.column(1).as_binary_view().data_buffers());
+            let struct_bytes = view_bytes(
+                batch
+                    .column(2)
+                    .as_struct()
+                    .column(0)
+                    .as_string_view()
+                    .data_buffers(),
+            );
+            let list_bytes = view_bytes(
+                batch
+                    .column(3)
+                    .as_list::<i32>()
+                    .values()
+                    .as_string_view()
+                    .data_buffers(),
+            );
+            assert!(
+                utf8_bytes < 1024,
+                "{label} utf8_view compacted: {utf8_bytes}"
+            );
+            assert!(
+                bin_bytes < 1024,
+                "{label} binary_view compacted: {bin_bytes}"
+            );
+            assert!(
+                struct_bytes < 1024,
+                "{label} struct utf8_view compacted: {struct_bytes}"
+            );
+            assert!(
+                list_bytes < 1024,
+                "{label} list utf8_view compacted: {list_bytes}"
+            );
+        }
+        assert_eq!(ipc_bytes(&[split], &schema), ipc_bytes(&[unsplit], &schema));
+
+        // Non-view arrays and nested containers without view descendants return None.
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        assert!(super::compact_view_array(&ints).unwrap().is_none());
+        let int_struct: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            arrow_schema::Fields::from(vec![Field::new("n", DataType::Int64, false)]),
+            vec![ints],
+            None,
+        ));
+        assert!(super::compact_view_array(&int_struct).unwrap().is_none());
     }
 
     #[test]

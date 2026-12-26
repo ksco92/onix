@@ -92,9 +92,6 @@ impl TableInput for DiffInput {
 /// Returns `true` only for known already-resident table or batch containers;
 /// unknown classes and one-shot streams return `false` and spool to disk.
 fn is_resident_table(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if obj.is_instance_of::<ArrowTable>() {
-        return Ok(true);
-    }
     let ty = obj.get_type();
     let module = ty.module()?;
     let qualname = ty.qualname()?;
