@@ -1,6 +1,6 @@
-//! Item hashing: the canonical equivalence key ([`ItemKey`]) and per-list hash table
-//! ([`HashedList`]) matching `DeepHash`'s item matching under `ignore_order=True`; see
-//! `docs/design/ignore-order.md`.
+//! Item hashing: canonical equivalence keys ([`ItemKey`], hash-consed [`ItemKeyId`]),
+//! set-member digests, and per-list hash tables ([`HashedList`]) matching `DeepHash`'s
+//! item matching under `ignore_order=True`; see `docs/design/ignore-order.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -9,108 +9,20 @@ use std::rc::Rc;
 use num_bigint::BigInt;
 
 use crate::lcs::{ScalarKey, mix_float_bits, python_scalar_key};
-use crate::value::{ObjectKind, Value};
+use crate::value::{Object, ObjectKey, ObjectKind, Value};
 
 use super::IgnoreOrderMemo;
 use super::fxhash::HashMap;
+use super::memo::CachedItemKey;
 
 // ---------------------------------------------------------------------
-// Distance-memo cache key
+// Canonical equivalence keys (`ItemKey` and hash-consed `ItemKeyId`)
 // ---------------------------------------------------------------------
 
-/// The distance memo's cache key for one side of a candidate pair: the value's exact structural
-/// identity (`Value`'s `PartialEq`), not [`ItemKey`], which ignores the order and repetition the
-/// distance reads (issue #31).
-#[derive(Clone)]
-pub(crate) struct DistKey(Rc<Value>);
-
-impl DistKey {
-    /// Clones `value` into a shared key; the whole value is hashed and compared per probe (cost:
-    /// [`IgnoreOrderMemo`]'s doc). The clone recurses natively, bounded by the
-    /// [`crate::diff::check_value_depth`] pre-pass.
-    pub(crate) fn new(value: &Value) -> Self {
-        Self(Rc::new(value.clone()))
-    }
-
-    /// Wraps an already-owned value with no clone — the test hook that lets the
-    /// stack-safety probe hash a value deeper than a native clone could build.
-    #[cfg(test)]
-    pub(crate) fn from_rc(value: Rc<Value>) -> Self {
-        Self(value)
-    }
-}
-
-impl PartialEq for DistKey {
-    fn eq(&self, other: &Self) -> bool {
-        // Iterative structural equality, stack-safe on deep values.
-        self.0 == other.0
-    }
-}
-
-impl Eq for DistKey {}
-
-impl Hash for DistKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_value(&self.0, state);
-    }
-}
-
-/// Hashes a value consistently with its structural `PartialEq` (equal values hash equal) for
-/// [`DistKey`] (issue #31). Iterative; nesting is user-controlled up to `max_depth`, so a
-/// recursive hasher would overflow the native stack. Per-lookup cost:
-/// [`super::memo::IgnoreOrderMemo`]'s doc.
-fn hash_value<H: Hasher>(root: &Value, state: &mut H) {
-    let mut stack: Vec<&Value> = vec![root];
-    while let Some(value) = stack.pop() {
-        core::mem::discriminant(value).hash(state);
-        match value {
-            Value::Null => {}
-            Value::Bool(b) => b.hash(state),
-            Value::Number(n) => number_key(n).hash(state),
-            Value::Str(s) => s.hash(state),
-            Value::DateTime(dt) => dt.instant().hash(state),
-            Value::Date(date) => date.ordinal().hash(state),
-            // Awareness first, then the instant `times_equal` compares within one bucket.
-            Value::Time(time) => {
-                time.utc_offset_seconds().is_some().hash(state);
-                time.sort_instant().hash(state);
-            }
-            Value::TimeDelta(value) => value.hash(state),
-            Value::Array(items) | Value::Tuple(items) => {
-                items.len().hash(state);
-                stack.extend(items.iter());
-            }
-            Value::Set(items) | Value::FrozenSet(items) => {
-                items.len().hash(state);
-                stack.extend(items.iter());
-            }
-            Value::Object(map) => {
-                map.len().hash(state);
-                // Tagged apart from a `dict` by kind and class `__name__`; same-named classes
-                // collide here and equality separates them.
-                map.is_custom_object().hash(state);
-                map.type_name().hash(state);
-                // A non-`str` key is pushed onto the work-stack: `ObjectKey` has no `Hash`.
-                for (key, _) in map {
-                    match key {
-                        crate::value::ObjectKey::Str(s) => s.hash(state),
-                        crate::value::ObjectKey::Other(value) => stack.push(value),
-                    }
-                }
-                stack.extend(map.values());
-            }
-        }
-    }
-}
-
-/// A canonical hash-equivalence key for one value under `ignore_order=True`, matching
-/// `DeepHash`'s item matching, not [`crate::lcs::all_basic_scalars`]'s:
-///
-/// - Numbers are type-tagged.
-/// - A nested list's key is order- and count-insensitive (`DeepHash`'s defaults).
-/// - A nested dict's key sorts by key.
+/// The scalar leaves shared by [`ItemKey`] (default-path set-member digests)
+/// and [`ItemKeyNode`] (hash-consed `ignore_order` keys).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ItemKey {
+pub(crate) enum ScalarItemKey {
     Null,
     /// Tagged apart from any integer.
     Bool(bool),
@@ -121,7 +33,7 @@ pub(crate) enum ItemKey {
     /// A float by [`deephash_float_bits`].
     Float(u64),
     /// WTF-8 bytes, so a lone surrogate keeps a distinct key.
-    Str(Vec<u8>),
+    Str(Box<[u8]>),
     /// By instant, a naive value read as UTC, as `DeepHash` normalizes it.
     DateTime(i64),
     /// By ordinal, in its own bucket: a date never pairs with a datetime.
@@ -131,6 +43,37 @@ pub(crate) enum ItemKey {
     Time(i64),
     /// By exact value.
     TimeDelta(crate::datetime::TimeDelta),
+}
+
+/// Hand-written so the `Float` arm runs through [`mix_float_bits`]; every other arm hashes as
+/// the derive would.
+impl Hash for ScalarItemKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(b) => b.hash(state),
+            Self::Int(i) => i.hash(state),
+            Self::BigInt(b) => b.hash(state),
+            Self::Float(bits) => mix_float_bits(*bits).hash(state),
+            Self::Str(s) => s.hash(state),
+            Self::DateTime(instant) => instant.hash(state),
+            Self::Date(ordinal) => ordinal.hash(state),
+            Self::Time(seconds_of_day) => seconds_of_day.hash(state),
+            Self::TimeDelta(value) => value.hash(state),
+        }
+    }
+}
+
+/// A canonical hash-equivalence key for one value under `ignore_order=True`, matching
+/// `DeepHash`'s item matching, not [`crate::lcs::all_basic_scalars`]'s:
+///
+/// - Numbers are type-tagged.
+/// - A nested list's key is order- and count-insensitive (`DeepHash`'s defaults).
+/// - A nested dict's key sorts by key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ItemKey {
+    Scalar(ScalarItemKey),
     /// Order- and count-insensitive: see this type's own doc.
     List(BTreeSet<ItemKey>),
     /// Keyed like [`ItemKey::List`] in its own bucket. A hashable tuple can inherit an earlier
@@ -146,40 +89,43 @@ pub(crate) enum ItemKey {
     /// Key-sorted; keys are keyed recursively, so a non-`str` key or a lone surrogate works.
     Dict(BTreeMap<ItemKey, ItemKey>),
     /// A custom object keyed like [`ItemKey::Dict`], tagged by class `__name__` as
-    /// `DeepHash._prep_obj` does; classes sharing a name match when attributes do. Cost:
-    /// `fxhash.rs`.
+    /// `DeepHash._prep_obj` does; classes sharing a name match when attributes do.
     Object(Box<str>, BTreeMap<ItemKey, ItemKey>),
-    /// An [`ObjectKind::Opaque`](crate::value::ObjectKind) token, by its Python object's identity
-    /// (cost: `fxhash.rs`).
+    /// An [`ObjectKind::Opaque`](crate::value::ObjectKind) token, by its Python object's identity.
     Opaque(Box<str>),
 }
 
-/// Hand-written so the `Float` arm runs through [`mix_float_bits`]; every other arm hashes as
-/// the derive would.
-impl std::hash::Hash for ItemKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        core::mem::discriminant(self).hash(state);
-        match self {
-            Self::Null => {}
-            Self::Bool(b) => b.hash(state),
-            Self::Int(i) => i.hash(state),
-            Self::BigInt(b) => b.hash(state),
-            Self::Float(bits) => mix_float_bits(*bits).hash(state),
-            Self::Str(s) => s.hash(state),
-            Self::DateTime(instant) => instant.hash(state),
-            Self::Date(ordinal) => ordinal.hash(state),
-            Self::Time(seconds_of_day) => seconds_of_day.hash(state),
-            Self::TimeDelta(value) => value.hash(state),
-            Self::List(items) | Self::Set(items) | Self::FrozenSet(items) => items.hash(state),
-            Self::Tuple(items) => items.hash(state),
-            Self::Dict(map) => map.hash(state),
-            Self::Opaque(identity) => identity.hash(state),
-            Self::Object(class, map) => {
-                class.hash(state);
-                map.hash(state);
-            }
-        }
+/// A hash-consed [`ItemKey`] id in [`IgnoreOrderMemo`], so list-level hashing,
+/// pairing, and set lookups hash and compare in `O(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ItemKeyId(usize);
+
+impl ItemKeyId {
+    /// The id for the entry at `index` (the interner's only constructor).
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index)
     }
+
+    /// This id's index into the interner's node table.
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// One level of a hash-consed [`ItemKey`], with every nested container
+/// replaced by its [`ItemKeyId`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ItemKeyNode {
+    Scalar(ScalarItemKey),
+    /// Sorted, deduplicated child ids (same set semantics as `BTreeSet<ItemKey>`).
+    List(Box<[ItemKeyId]>),
+    Tuple(Box<[ItemKeyId]>),
+    Set(Box<[ItemKeyId]>),
+    FrozenSet(Box<[ItemKeyId]>),
+    /// Sorted by key [`ItemKeyId`], keeping the last value on equal keys.
+    Dict(Box<[(ItemKeyId, ItemKeyId)]>),
+    Object(Box<str>, Box<[(ItemKeyId, ItemKeyId)]>),
+    Opaque(Box<str>),
 }
 
 /// One element of a hashable tuple's Python identity: a scalar by value, or a nested tuple by
@@ -317,19 +263,7 @@ pub(crate) fn set_member_digest(root: &Value, memo: &IgnoreOrderMemo) -> RepId {
 
     while let Some(value) = stack.pop() {
         order.push(value);
-        match value {
-            Value::Array(items) | Value::Tuple(items) => stack.extend(items.iter()),
-            Value::Set(items) | Value::FrozenSet(items) => stack.extend(items.iter()),
-            Value::Object(map) => stack.extend(map.values()),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::Str(_)
-            | Value::DateTime(_)
-            | Value::Date(_)
-            | Value::Time(_)
-            | Value::TimeDelta(_) => {}
-        }
+        stack.extend(value.children());
     }
 
     // Each entry: the node's content id and its Python-equality part (`None` when unhashable,
@@ -346,7 +280,9 @@ pub(crate) fn set_member_digest(root: &Value, memo: &IgnoreOrderMemo) -> RepId {
             | Value::Date(_)
             | Value::Time(_)
             | Value::TimeDelta(_) => {
-                let rep = memo.content_rep(MemberContent::Scalar(scalar_content_key(value)));
+                let scalar =
+                    scalar_item_key(value).expect("scalar_item_key covers every scalar leaf");
+                let rep = memo.content_rep(MemberContent::Scalar(ItemKey::Scalar(scalar)));
                 let part = python_scalar_key(value)
                     .map(MemberPart::Scalar)
                     .expect("python_scalar_key covers every scalar");
@@ -442,26 +378,26 @@ fn build_container(
     (rep, Some(MemberPart::Node(node)))
 }
 
-/// The content digest of one scalar leaf, matching [`keyed`]'s scalar arms.
-fn scalar_content_key(value: &Value) -> ItemKey {
-    match value {
-        Value::Null => ItemKey::Null,
-        Value::Bool(b) => ItemKey::Bool(*b),
+/// The content digest of one scalar leaf, `None` for any container.
+fn scalar_item_key(value: &Value) -> Option<ScalarItemKey> {
+    Some(match value {
+        Value::Null => ScalarItemKey::Null,
+        Value::Bool(b) => ScalarItemKey::Bool(*b),
         Value::Number(n) => number_key(n),
-        Value::Str(s) => ItemKey::Str(s.as_bytes().to_vec()),
-        Value::DateTime(dt) => ItemKey::DateTime(dt.instant()),
-        Value::Date(date) => ItemKey::Date(date.ordinal()),
-        Value::Time(time) => ItemKey::Time(time.hash_seconds_of_day()),
-        Value::TimeDelta(value) => ItemKey::TimeDelta(value.value()),
+        Value::Str(s) => ScalarItemKey::Str(Box::from(s.as_bytes())),
+        Value::DateTime(dt) => ScalarItemKey::DateTime(dt.instant()),
+        Value::Date(date) => ScalarItemKey::Date(date.ordinal()),
+        Value::Time(time) => ScalarItemKey::Time(time.hash_seconds_of_day()),
+        Value::TimeDelta(value) => ScalarItemKey::TimeDelta(value.value()),
         Value::Array(_)
         | Value::Tuple(_)
         | Value::Set(_)
         | Value::FrozenSet(_)
-        | Value::Object(_) => unreachable!("scalar_content_key is only called on scalar leaves"),
-    }
+        | Value::Object(_) => return None,
+    })
 }
 
-/// The bit pattern [`ItemKey::Float`] keys a float by: signed zero folded
+/// The bit pattern [`ScalarItemKey::Float`] keys a float by: signed zero folded
 /// ([`crate::value::fold_signed_zero`]), and one fixed representative for every `NaN`, since
 /// `DeepHash` digests a `NaN` by `str()`, the same three characters whatever its bits.
 fn deephash_float_bits(f: f64) -> u64 {
@@ -473,27 +409,25 @@ fn deephash_float_bits(f: f64) -> u64 {
 }
 
 /// The type-distinct key for a bare number ([`deephash_float_bits`] for a float).
-fn number_key(n: &crate::value::Number) -> ItemKey {
+fn number_key(n: &crate::value::Number) -> ScalarItemKey {
     if n.is_f64() {
         let f = n
             .as_f64()
             .expect("Number::is_f64 guarantees as_f64 succeeds");
-        return ItemKey::Float(deephash_float_bits(f));
+        return ScalarItemKey::Float(deephash_float_bits(f));
     }
     if let Some(i) = n.as_i128() {
-        return ItemKey::Int(i);
+        return ScalarItemKey::Int(i);
     }
-    ItemKey::BigInt(Box::new(
+    ScalarItemKey::BigInt(Box::new(
         n.as_big()
             .expect("a non-float Number that overflows i128 is an arbitrary-precision integer")
             .clone(),
     ))
 }
 
-/// Computes `value`'s [`ItemKey`]; a tuple Python-equal to one hashed earlier in the diff inherits
-/// its key through `memo` (`docs/design/ignore-order.md`, "Distance memo"). Recurses natively:
-/// callers first prove the nesting within [`check_value_depth`](crate::diff::check_value_depth)
-/// (`docs/design/ignore-order.md`, "Depth safety").
+/// Computes `value`'s [`ItemKey`]; used by default-path [`set_member_digest`]
+/// (never touches `FxHash`). Recurses natively on container dict keys.
 pub(crate) fn item_key(value: &Value, memo: &IgnoreOrderMemo) -> ItemKey {
     keyed(value, memo, false).0
 }
@@ -502,21 +436,14 @@ pub(crate) fn item_key(value: &Value, memo: &IgnoreOrderMemo) -> ItemKey {
 /// tuple's own elements) and it is hashable; one walk, since a nested tuple's identity is known
 /// only once it is interned.
 fn keyed(value: &Value, memo: &IgnoreOrderMemo, want_part: bool) -> (ItemKey, Option<PyHashPart>) {
-    let part = || {
-        want_part
+    if let Some(scalar) = scalar_item_key(value) {
+        let part = want_part
             .then(|| python_scalar_key(value).map(PyHashPart::Scalar))
-            .flatten()
-    };
+            .flatten();
+        return (ItemKey::Scalar(scalar), part);
+    }
 
     match value {
-        Value::Null => (ItemKey::Null, part()),
-        Value::Bool(b) => (ItemKey::Bool(*b), part()),
-        Value::Str(s) => (ItemKey::Str(s.as_bytes().to_vec()), part()),
-        Value::DateTime(value) => (ItemKey::DateTime(value.instant()), part()),
-        Value::Date(value) => (ItemKey::Date(value.ordinal()), part()),
-        Value::Time(value) => (ItemKey::Time(value.hash_seconds_of_day()), part()),
-        Value::TimeDelta(value) => (ItemKey::TimeDelta(value.value()), part()),
-        Value::Number(n) => (number_key(n), part()),
         Value::Array(items) => (
             ItemKey::List(items.iter().map(|i| item_key(i, memo)).collect()),
             None,
@@ -550,16 +477,24 @@ fn keyed(value: &Value, memo: &IgnoreOrderMemo, want_part: bool) -> (ItemKey, Op
             };
             (key, None)
         }
+        Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Str(_)
+        | Value::DateTime(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::TimeDelta(_) => unreachable!("scalars return above"),
     }
 }
 
-/// One [`ObjectKey`](crate::value::ObjectKey)'s [`ItemKey`], shared by [`keyed`]'s dict case and
+/// One [`ObjectKey`]'s [`ItemKey`], shared by [`keyed`]'s dict case and
 /// [`set_member_digest`]'s so `ItemKey::Dict` and `MemberContent::UnhashableDict` key a dict
 /// identically. `ObjectKey` has no `Hash` derive; every content hash of one goes through here.
-fn object_key_item_key(key: &crate::value::ObjectKey, memo: &IgnoreOrderMemo) -> ItemKey {
+fn object_key_item_key(key: &ObjectKey, memo: &IgnoreOrderMemo) -> ItemKey {
     match key {
-        crate::value::ObjectKey::Str(s) => ItemKey::Str(s.as_bytes().to_vec()),
-        crate::value::ObjectKey::Other(value) => item_key(value, memo),
+        ObjectKey::Str(s) => ItemKey::Scalar(ScalarItemKey::Str(Box::from(s.as_bytes()))),
+        ObjectKey::Other(value) => item_key(value, memo),
     }
 }
 
@@ -590,15 +525,161 @@ fn tuple_keyed(items: &[Value], memo: &IgnoreOrderMemo) -> (ItemKey, Option<PyHa
 }
 
 // ---------------------------------------------------------------------
+// Hash-consed `ignore_order` item hashing
+// ---------------------------------------------------------------------
+
+/// Computes `value`'s hash-consed [`ItemKeyId`], reusing `memo`'s pinned-node
+/// cache so each container is walked once per diff. Callers first prove the
+/// nesting within `max_depth` (`docs/design/ignore-order.md`, "Depth safety").
+pub(crate) fn item_key_id(value: &Value, memo: &IgnoreOrderMemo) -> ItemKeyId {
+    keyed_id(value, memo, false).0
+}
+
+fn keyed_id(
+    value: &Value,
+    memo: &IgnoreOrderMemo,
+    want_part: bool,
+) -> (ItemKeyId, Option<PyHashPart>) {
+    if let Some(scalar) = scalar_item_key(value) {
+        let id = memo.intern_item_key(ItemKeyNode::Scalar(scalar));
+        let part = want_part
+            .then(|| python_scalar_key(value).map(PyHashPart::Scalar))
+            .flatten();
+        return (id, part);
+    }
+
+    if let Some(cached) = memo.cached_item_key(value) {
+        let part = want_part
+            .then_some(cached.tuple_id)
+            .flatten()
+            .map(PyHashPart::Tuple);
+        return (cached.id, part);
+    }
+
+    #[cfg(test)]
+    memo.record_node_walk();
+
+    let (id, tuple_id) = match value {
+        Value::Array(items) => (
+            memo.intern_item_key(ItemKeyNode::List(sorted_dedup_ids(items, memo))),
+            None,
+        ),
+        Value::Tuple(items) => tuple_keyed_id(items, memo),
+        Value::Set(items) => (
+            memo.intern_item_key(ItemKeyNode::Set(sorted_dedup_ids(items, memo))),
+            None,
+        ),
+        Value::FrozenSet(items) => (
+            memo.intern_item_key(ItemKeyNode::FrozenSet(sorted_dedup_ids(items, memo))),
+            None,
+        ),
+        Value::Object(map) => (object_item_key_id(map, memo), None),
+        Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Str(_)
+        | Value::DateTime(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::TimeDelta(_) => unreachable!("scalars return above"),
+    };
+
+    memo.cache_item_key(value, CachedItemKey { id, tuple_id });
+    let part = want_part
+        .then_some(tuple_id)
+        .flatten()
+        .map(PyHashPart::Tuple);
+    (id, part)
+}
+
+fn sorted_dedup_ids(items: &[Value], memo: &IgnoreOrderMemo) -> Box<[ItemKeyId]> {
+    let mut ids: Vec<ItemKeyId> = items.iter().map(|item| item_key_id(item, memo)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_boxed_slice()
+}
+
+fn object_item_key_id(map: &Object, memo: &IgnoreOrderMemo) -> ItemKeyId {
+    if let Some(identity) = map
+        .opaque_identity()
+        .filter(|_| map.kind() == ObjectKind::Opaque)
+    {
+        return memo.intern_item_key(ItemKeyNode::Opaque(Box::from(identity)));
+    }
+    let mut entries: Vec<(ItemKeyId, ItemKeyId)> = map
+        .iter()
+        .map(|(k, v)| (object_key_item_key_id(k, memo), item_key_id(v, memo)))
+        .collect();
+    // Stable sort keeps later entries after earlier ones with the same key, so coalescing
+    // keeps the last value just like `BTreeMap::from_iter`.
+    entries.sort_by_key(|(k, _)| *k);
+    let mut deduped: Vec<(ItemKeyId, ItemKeyId)> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if let Some(last) = deduped.last_mut()
+            && last.0 == k
+        {
+            last.1 = v;
+            continue;
+        }
+        deduped.push((k, v));
+    }
+    let attrs = deduped.into_boxed_slice();
+    let node = if matches!(map.kind(), ObjectKind::CustomObject | ObjectKind::Failed) {
+        ItemKeyNode::Object(Box::from(map.type_name().unwrap_or_default()), attrs)
+    } else {
+        ItemKeyNode::Dict(attrs)
+    };
+    memo.intern_item_key(node)
+}
+
+fn object_key_item_key_id(key: &ObjectKey, memo: &IgnoreOrderMemo) -> ItemKeyId {
+    match key {
+        ObjectKey::Str(s) => {
+            let scalar = ScalarItemKey::Str(Box::from(s.as_bytes()));
+            memo.intern_item_key(ItemKeyNode::Scalar(scalar))
+        }
+        ObjectKey::Other(value) => item_key_id(value, memo),
+    }
+}
+
+fn tuple_keyed_id(items: &[Value], memo: &IgnoreOrderMemo) -> (ItemKeyId, Option<TupleId>) {
+    let mut children = Vec::with_capacity(items.len());
+    let mut parts = Vec::with_capacity(items.len());
+    let mut hashable = true;
+
+    for item in items {
+        let (child_id, child_part) = keyed_id(item, memo, hashable);
+        children.push(child_id);
+        match child_part {
+            Some(child_part) => parts.push(child_part),
+            None => hashable = false,
+        }
+    }
+
+    children.sort_unstable();
+    children.dedup();
+    let children = children.into_boxed_slice();
+
+    if !hashable {
+        return (memo.intern_item_key(ItemKeyNode::Tuple(children)), None);
+    }
+
+    let (id, digest) = memo.tuple_digest_id(PyHashKey(parts.into_boxed_slice()), || {
+        memo.intern_item_key(ItemKeyNode::Tuple(children))
+    });
+    (digest, Some(id))
+}
+
+// ---------------------------------------------------------------------
 // Per-list hash tables
 // ---------------------------------------------------------------------
 
-/// One list's items hashed via [`item_key`] and reduced to first-occurrence distinct entries, as
-/// `DeepDiff`'s `_create_hashtable` does.
+/// One list's items hashed via [`item_key_id`] and reduced to first-occurrence distinct entries,
+/// as `DeepDiff`'s `_create_hashtable` does.
 pub(crate) struct HashedList<'a> {
-    /// Distinct keys in first-occurrence order, shared by [`Rc`] with [`Self::info`].
-    pub(crate) distinct_order: Vec<Rc<ItemKey>>,
-    info: HashMap<Rc<ItemKey>, (usize, &'a Value)>,
+    /// Distinct keys in first-occurrence order.
+    pub(crate) distinct_order: Vec<ItemKeyId>,
+    info: HashMap<ItemKeyId, (usize, &'a Value)>,
 }
 
 impl<'a> HashedList<'a> {
@@ -606,12 +687,12 @@ impl<'a> HashedList<'a> {
     /// with the other list's table, built by a second call.
     pub(crate) fn build(items: &'a [Value], memo: &IgnoreOrderMemo) -> Self {
         let mut distinct_order = Vec::new();
-        let mut info: HashMap<Rc<ItemKey>, (usize, &'a Value)> = HashMap::default();
+        let mut info: HashMap<ItemKeyId, (usize, &'a Value)> = HashMap::default();
 
         for (idx, item) in items.iter().enumerate() {
-            let key = Rc::new(item_key(item, memo));
+            let key = item_key_id(item, memo);
 
-            if let std::collections::hash_map::Entry::Vacant(entry) = info.entry(Rc::clone(&key)) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = info.entry(key) {
                 distinct_order.push(key);
                 entry.insert((idx, item));
             }
@@ -623,8 +704,8 @@ impl<'a> HashedList<'a> {
         }
     }
 
-    pub(crate) fn contains(&self, key: &ItemKey) -> bool {
-        self.info.contains_key(key)
+    pub(crate) fn contains(&self, key: ItemKeyId) -> bool {
+        self.info.contains_key(&key)
     }
 
     /// The first-occurrence `(index, value)` for `key`.
@@ -632,7 +713,7 @@ impl<'a> HashedList<'a> {
     /// # Panics
     ///
     /// Panics if `key` is not in this list's table.
-    pub(crate) fn get(&self, key: &ItemKey) -> (usize, &'a Value) {
-        self.info[key]
+    pub(crate) fn get(&self, key: ItemKeyId) -> (usize, &'a Value) {
+        self.info[&key]
     }
 }

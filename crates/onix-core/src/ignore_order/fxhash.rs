@@ -1,66 +1,40 @@
-//! `FxHash`: a small, fast, non-cryptographic hasher for this module's `HashMap`/`HashSet`s.
-//! See [`FxHasher`]'s doc for the accepted `DoS` trade-off and which tables carry it.
+//! Non-cryptographic `FxHash` maps/sets for `ignore_order=true`; see [`FxHasher`].
 
 use std::hash::BuildHasherDefault;
 
-/// This module's [`HashMap`](std::collections::HashMap), keyed with [`FxHasher`].
 pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
-/// The [`HashMap`] equivalent for [`std::collections::HashSet`].
 pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxHasher>>;
 
-/// The `FxHash` algorithm (the one `rustc` itself uses for compiler-hot-path hash maps),
-/// implemented from scratch.
+/// `FxHash` hasher (not collision-resistant: fixed [`FX_SEED`], invertible step).
 ///
-/// # `DoS` trade-off (this hasher is *not* collision-resistant)
+/// Crafted collisions degrade lookups to `O(n)` on top of `O(N²)` pairing. Every
+/// `FxHash` table is reached only under `ignore_order=true`:
+/// - [`IgnoreOrderMemo`](super::memo::IgnoreOrderMemo): `cache`, `item_key_intern`,
+///   `dist_intern`, `node_cache`.
+/// - [`HashedList`](super::hash::HashedList): `info`.
+/// - `pairing`: `AddedCandidates::buckets`, `most_in_common_pairs`, `used`, `pairs`.
+/// - `mod`: `consumed_removed`, `unpaired_added_indices`.
 ///
-/// `FxHash` uses a fixed, public seed ([`FX_SEED`]) and an invertible step: a crafted
-/// collision degrades an `FxHash` map or set from `O(1)` to `O(n)` per operation, pushing
-/// [`HashedList::build`](super::hash::HashedList::build) from `O(n)` to `O(n²)` on an
-/// all-colliding list, on top of the module's `O(N²)` pairing.
-/// [`HashedList`](super::hash::HashedList), `AddedCandidates`, the pairing/`used` sets and
-/// its result maps (`most_in_common_pairs`, `pairs`), `consumed_removed`, and the distance
-/// memo are `FxHash`-keyed and reached only under `ignore_order=true`: an accepted,
-/// documented `DoS` trade-off — `SipHash` there slows the pairing hot path. No default-path
-/// table is `FxHash`-keyed:
-/// [`IgnoreOrderMemo`](super::memo::IgnoreOrderMemo)'s `tuple_ids`, which set comparison
-/// reaches through `set_member_digest` -> `tuple_keyed` -> `tuple_digest` for a tuple dict
-/// key inside a set member, is a `BTreeMap` (below), and
-/// [`is_below_threshold_to_diff_deeper`](super::distance::is_below_threshold_to_diff_deeper),
-/// called by `object_diff` for every unequal dict pair, counts dict-key overlap by a sorted
-/// merge, with no table. Bound untrusted input against the module's `O(N²)` pairing
-/// regardless of hasher.
+/// Default-path (`ignore_order=false`) tables avoid `FxHash`: `node_table`,
+/// `member_content`, and `tuple_ids` are `BTreeMap`s with no `Hash` derive
+/// (`O(log n)` probes; `MemberContent::UnhashableDict` walks its `ItemKey` tree;
+/// `PyHashKey` compares elements with nested tuples as one id), and
+/// `is_below_threshold_to_diff_deeper` merges sorted `str` keys without a table
+/// (`BTreeMap`/`BTreeSet` for non-`str` keys). Bound untrusted input regardless.
 ///
-/// Every `FxHash`-keyed type carrying a float ([`ItemKey`](super::hash::ItemKey),
-/// [`ScalarKey`](crate::lcs::ScalarKey), and the distance memo's
-/// [`DistKey`](super::hash::DistKey) via `number_key`) mixes its bits first
-/// ([`mix_float_bits`](crate::lcs::mix_float_bits)), so integral and half-integer floats —
-/// whose raw bit patterns share many trailing zeros — do not collide by accident. Every `NaN`
-/// additionally folds onto one fixed key, matching `DeepHash`'s `str()`-based digest: this
-/// changes which values these tables treat as the same item, not their per-lookup cost.
-///
-/// `node_table`, `member_content` and `tuple_ids` in `IgnoreOrderMemo` are `BTreeMap`s instead,
-/// since they are keyed by attacker-controlled member content and reached on the default path
-/// too, with no `Hash` derive: `O(log n)` worst case, always, though each comparison still
-/// walks the whole probed key — `member_content`'s `MemberContent::UnhashableDict` key is
-/// itself keyed by each dict key's own `ItemKey` tree, not a flat string.
-///
-/// An integer beyond `i128` (`ItemKey::BigInt`) hashes and compares by its magnitude digits,
-/// `O(digits)` not `O(1)` per lookup — inside a hashable tuple it reaches the same cost via
-/// `ScalarKey::Big` and `tuple_ids`, through `PyHashPart::Scalar` — a cost the `ignore_order`
-/// element-count cap does not bound: one huge integer costs its own digit length regardless
-/// of element count. A custom object's `ItemKey::Object` costs `ItemKey::Dict`'s full walk
-/// plus one class-name comparison, and two distinct classes sharing a `__name__` share its
-/// bucket; `ItemKey::Opaque` costs one identity string comparison.
+/// `ItemKeyNode`/`DistNode` intern one level (`O(arity)` per lookup, `O(1)` via
+/// ids and `NodePtr` in `node_cache`); floats and `NodePtr` mix via
+/// [`mix_float_bits`](crate::lcs::mix_float_bits) (`NaN` folds in `ScalarItemKey`);
+/// `BigInt` costs `O(digits)` (including in `tuple_ids`); `ItemKeyNode::Object`
+/// hashes class name + attrs (shared `__name__` collides); `Opaque` compares id.
 #[derive(Default)]
 pub(crate) struct FxHasher {
     pub(crate) hash: u64,
 }
 
-/// `FxHash`'s seed constant (golden-ratio-derived odd constant).
 pub(crate) const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
 impl FxHasher {
-    /// Folds one word into the hash: rotate, xor, multiply — `FxHash`'s mixing step.
     pub(crate) fn add_to_hash(&mut self, word: u64) {
         self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
     }

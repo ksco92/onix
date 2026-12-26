@@ -346,6 +346,12 @@ impl<T> Typed<T> {
         self.class_name.as_deref()
     }
 
+    /// A cloned handle to the subclass name, or `None` for the exact base type.
+    #[must_use]
+    pub(crate) fn class_name_arc(&self) -> Option<Arc<str>> {
+        self.class_name.clone()
+    }
+
     /// Unwraps, discarding the class name.
     pub(crate) fn into_inner(self) -> T {
         self.inner
@@ -553,6 +559,63 @@ fn push_escaped_run(run: &str, out: &mut String) {
     let quoted =
         serde_json::to_string(run).expect("a &str always serializes to a JSON string literal");
     out.push_str(&quoted[1..quoted.len() - 1]);
+}
+
+pub(crate) enum ValueChildren<'a> {
+    Scalar,
+    Slice(std::slice::Iter<'a, Value>),
+    Object(std::slice::Iter<'a, (ObjectKey, Value)>),
+}
+
+impl ValueChildren<'_> {
+    pub(crate) fn is_container(&self) -> bool {
+        !matches!(self, Self::Scalar)
+    }
+}
+
+impl<'a> Iterator for ValueChildren<'a> {
+    type Item = &'a Value;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Scalar => None,
+            Self::Slice(iter) => iter.next(),
+            Self::Object(iter) => iter.next().map(|(_, value)| value),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for ValueChildren<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Scalar => 0,
+            Self::Slice(iter) => iter.len(),
+            Self::Object(iter) => iter.len(),
+        }
+    }
+}
+
+impl Value {
+    pub(crate) fn children(&self) -> ValueChildren<'_> {
+        match self {
+            Self::Array(items) | Self::Tuple(items) => ValueChildren::Slice(items.iter()),
+            Self::Set(items) | Self::FrozenSet(items) => ValueChildren::Slice(items.iter()),
+            Self::Object(map) => ValueChildren::Object(map.entries.iter()),
+            Self::Null
+            | Self::Bool(_)
+            | Self::Number(_)
+            | Self::Str(_)
+            | Self::DateTime(_)
+            | Self::Date(_)
+            | Self::Time(_)
+            | Self::TimeDelta(_) => ValueChildren::Scalar,
+        }
+    }
 }
 
 impl From<serde_json::Value> for Value {
@@ -948,6 +1011,12 @@ impl SetItems {
     pub fn type_name(&self) -> Option<&str> {
         self.type_name.as_deref()
     }
+
+    /// A cloned handle to the subclass name, or `None` for the exact base type.
+    #[must_use]
+    pub(crate) fn type_name_arc(&self) -> Option<Arc<str>> {
+        self.type_name.clone()
+    }
 }
 
 impl std::ops::Deref for SetItems {
@@ -1152,7 +1221,7 @@ impl Key {
 /// What an [`Object`]'s entries represent. A `dict` entry renders as a subscript
 /// (`root['key']`), a custom object's attribute as a dotted access (`root.attr`), and the two
 /// never hash-match or pair under `ignore_order`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     /// A Python `dict` (or a `dict` subclass), rendered with subscript paths.
     Dict,
@@ -1211,7 +1280,7 @@ struct ObjectClass {
 }
 
 /// The lengths `ignore_order`'s distance reads off a custom object beyond its attributes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectLengths {
     /// `len(obj.__dict__)`, `0` without one: `_get_item_length` of the object.
     pub dict_len: usize,
@@ -1336,6 +1405,20 @@ impl Object {
     #[must_use]
     pub fn type_name(&self) -> Option<&str> {
         self.class.as_ref().map(|class| class.name.as_ref())
+    }
+
+    /// The class or token identity, or `None` for a plain `dict`.
+    #[must_use]
+    pub(crate) fn class_identity(&self) -> Option<&Arc<str>> {
+        self.class.as_ref().map(|class| &class.identity)
+    }
+
+    /// Sorted names of entries read from the class, empty for a plain `dict`.
+    #[must_use]
+    pub(crate) fn class_attributes(&self) -> &[Arc<str>] {
+        self.class
+            .as_ref()
+            .map_or(&[], |class| &class.class_attributes)
     }
 
     /// Whether `self` and `other` are the same Python class: equal class identity and kind

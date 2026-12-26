@@ -156,6 +156,12 @@ fn object_pair_diff(
 pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
     a == b
 }
+pub(crate) fn max_depth_error(path: &[PathSegment], max_depth: usize) -> Error {
+    Error::MaxDepthExceeded {
+        path: render_path(path).to_string(),
+        max_depth,
+    }
+}
 /// Returns `true` if `value`'s own nesting exceeds `limit`, with `value` as depth `0`. Iterative,
 /// so it cannot overflow the stack it guards; peak heap tracks input size.
 pub(crate) fn deeper_than(value: &Value, limit: usize) -> bool {
@@ -165,23 +171,7 @@ pub(crate) fn deeper_than(value: &Value, limit: usize) -> bool {
         if depth > limit {
             return true;
         }
-        match v {
-            Value::Array(items) | Value::Tuple(items) => {
-                stack.extend(items.iter().map(|item| (item, depth + 1)));
-            }
-            Value::Set(items) | Value::FrozenSet(items) => {
-                stack.extend(items.iter().map(|item| (item, depth + 1)));
-            }
-            Value::Object(map) => stack.extend(map.values().map(|item| (item, depth + 1))),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::Str(_)
-            | Value::DateTime(_)
-            | Value::Date(_)
-            | Value::Time(_)
-            | Value::TimeDelta(_) => {}
-        }
+        stack.extend(v.children().map(|item| (item, depth + 1)));
     }
 
     false
@@ -195,10 +185,7 @@ pub(crate) fn check_value_depth(
     max_depth: usize,
 ) -> Result<(), Error> {
     if deeper_than(value, max_depth.saturating_sub(depth)) {
-        return Err(Error::MaxDepthExceeded {
-            path: render_path(path).to_string(),
-            max_depth,
-        });
+        return Err(max_depth_error(path, max_depth));
     }
     Ok(())
 }
@@ -219,10 +206,7 @@ pub(crate) fn check_map_depth(
     max_depth: usize,
 ) -> Result<(), Error> {
     if map_deeper_than(map, max_depth.saturating_sub(depth)) {
-        return Err(Error::MaxDepthExceeded {
-            path: render_path(path).to_string(),
-            max_depth,
-        });
+        return Err(max_depth_error(path, max_depth));
     }
     Ok(())
 }
@@ -234,10 +218,7 @@ pub(crate) fn check_traversal_depth(
     max_depth: usize,
 ) -> Result<(), Error> {
     if depth > max_depth {
-        return Err(Error::MaxDepthExceeded {
-            path: render_path(path).to_string(),
-            max_depth,
-        });
+        return Err(max_depth_error(path, max_depth));
     }
     Ok(())
 }
