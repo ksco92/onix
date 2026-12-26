@@ -3,6 +3,7 @@
 //! size. See `docs/design/row-diff.md` for the algorithm, hashing, and value-semantics detail.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::hash::Hasher;
 use std::num::NonZeroUsize;
@@ -2069,47 +2070,27 @@ fn cell_hash(hasher: &RowHasher, array: &ArrayRef, row: usize) -> Result<u128, T
     Ok(cell.finish())
 }
 
-/// Renders one non-null cell via `try_to_string`, or a typed
-/// [`TableDiffError::Render`] naming `column`. Never `Display`, which writes
-/// `ERROR: …` for an out-of-range temporal value.
-fn render_value(
-    formatter: &ArrayFormatter,
-    row: usize,
-    column: &str,
-) -> Result<String, TableDiffError> {
-    formatter
-        .value(row)
-        .try_to_string()
-        .map_err(|e| TableDiffError::Render {
-            column: column.to_string(),
-            message: e.to_string(),
-        })
-}
-
-/// Renders a `Duration` cell as ISO 8601 `PT<seconds>S` from its raw value and
+/// Appends a `Duration` cell as ISO 8601 `PT<seconds>S` from its raw value and
 /// unit, never the formatter, which can write `<invalid>` and still succeed.
-fn render_duration(raw: i64, unit: TimeUnit) -> String {
+fn write_duration(raw: i64, unit: TimeUnit, out: &mut String) {
     let nanos = unit_nanos(raw, unit);
     let abs = nanos.unsigned_abs();
     let seconds = abs / 1_000_000_000;
     let frac = abs % 1_000_000_000;
     // ISO 8601 and arrow-cast put the sign before `P`, e.g. `-PT1S`.
-    let mut out = String::new();
     if nanos < 0 {
         out.push('-');
     }
-    out.push_str("PT");
-    out.push_str(&seconds.to_string());
+    let _ = write!(out, "PT{seconds}");
     if frac != 0 {
-        out.push('.');
-        out.push_str(format!("{frac:09}").trim_end_matches('0'));
+        let _ = write!(out, ".{frac:09}");
+        out.truncate(out.trim_end_matches('0').len());
     }
     out.push('S');
-    out
 }
 
 /// One side's cell renderer: the Arrow formatter for most types, or a
-/// dependency-free [`render_duration`] for a `Duration` column (which the
+/// dependency-free [`write_duration`] for a `Duration` column (which the
 /// formatter can render as a `<invalid>` sentinel).
 pub(crate) enum SideRenderer<'a> {
     Formatter(ArrayFormatter<'a>),
@@ -2130,10 +2111,32 @@ impl<'a> SideRenderer<'a> {
     }
 
     pub(crate) fn render(&self, row: usize, column: &str) -> Result<String, TableDiffError> {
+        let mut out = String::new();
+        self.render_into(row, column, &mut out)?;
+        Ok(out)
+    }
+
+    fn render_into(
+        &self,
+        row: usize,
+        column: &str,
+        out: &mut String,
+    ) -> Result<(), TableDiffError> {
         match self {
-            SideRenderer::Formatter(formatter) => render_value(formatter, row, column),
+            SideRenderer::Formatter(formatter) => {
+                // Uses `ValueFormatter::write`, never `Display` (which writes
+                // `ERROR: …` on an out-of-range temporal value).
+                formatter
+                    .value(row)
+                    .write(out)
+                    .map_err(|e| TableDiffError::Render {
+                        column: column.to_string(),
+                        message: e.to_string(),
+                    })
+            }
             SideRenderer::Duration(array, unit) => {
-                Ok(render_duration(duration_value(array, *unit, row), *unit))
+                write_duration(duration_value(array, *unit, row), *unit, out);
+                Ok(())
             }
         }
     }
@@ -2144,8 +2147,8 @@ impl<'a> SideRenderer<'a> {
 /// release wheel compiles out.
 fn check_distinct_renderings(
     change: &str,
-    old: Option<&String>,
-    new: Option<&String>,
+    old: Option<&str>,
+    new: Option<&str>,
     column: &str,
 ) -> Result<(), TableDiffError> {
     if change == CHANGE_VALUE && old == new {
@@ -2464,7 +2467,7 @@ fn emit_column_records(
         } else {
             Some(right_renderer.render(right_row, name)? + &right_suffix)
         };
-        check_distinct_renderings(change, old_value.as_ref(), new_value.as_ref(), name)?;
+        check_distinct_renderings(change, old_value.as_deref(), new_value.as_deref(), name)?;
         // The output addresses each left changed row by a `u32` index (the
         // `take` indices); refuse if there are more than `u32` can address.
         let left_row = u32::try_from(left_row).map_err(|_| TableDiffError::TooManyChangedRows {
@@ -3605,17 +3608,17 @@ struct EmitPlan<'a> {
     threads: usize,
 }
 
-/// Emits the changed-cell records for one partition, comparing and rendering its
+/// Emits the changed-cell chunks for one partition, comparing and rendering its
 /// rows across `threads` workers (split by row range). The change kind and
-/// rendering follow the same rules as [`emit_column_records`]; each record
-/// carries the row's global scan-order index so the output can be reassembled in
-/// [`diff_cells`]'s order.
+/// rendering follow [`emit_column_records`]; each emitted cell carries its row's
+/// global scan-order index so the output can be reassembled in [`diff_cells`]'s
+/// order.
 // `row as u32` indexes a partition's right rows, checked below to fit `u32`.
 #[allow(clippy::cast_possible_truncation)]
 fn emit_partition(
     data: &PartitionData<'_>,
     plan: &EmitPlan<'_>,
-) -> Result<Vec<CellRecord>, TableDiffError> {
+) -> Result<Vec<WorkerCells>, TableDiffError> {
     let n_left = data.left_key_hashes.len();
     if n_left == 0 {
         return Ok(Vec::new());
@@ -3645,7 +3648,7 @@ fn emit_partition(
     let workers = plan.threads.min(n_left).max(1);
     let chunk = n_left.div_ceil(workers);
     let opts = FormatOptions::default();
-    let outcomes = std::thread::scope(|scope| -> Result<Vec<Vec<CellRecord>>, TableDiffError> {
+    let outcomes = std::thread::scope(|scope| -> Result<Vec<WorkerCells>, TableDiffError> {
         let mut handles = Vec::with_capacity(workers);
         for w in 0..workers {
             let lo = w * chunk;
@@ -3658,19 +3661,39 @@ fn emit_partition(
             let left_global_index = data.left_global_index;
             let hasher = plan.hasher;
             let opts = &opts;
-            handles.push(
-                scope.spawn(move || -> Result<Vec<CellRecord>, TableDiffError> {
-                    emit_row_range(plans, right_rows, left_global_index, hasher, opts, lo, hi)
-                }),
-            );
+            handles.push(scope.spawn(move || {
+                emit_row_range(plans, right_rows, left_global_index, hasher, opts, lo, hi)
+            }));
         }
         join_results(handles)
     })?;
-    Ok(outcomes.into_iter().flatten().collect())
+    Ok(outcomes
+        .into_iter()
+        .filter(|chunk| !chunk.gidx.is_empty())
+        .collect())
+}
+
+fn render_side<'a>(
+    is_null: bool,
+    renderer: &SideRenderer<'_>,
+    row: usize,
+    column: &str,
+    suffix: &str,
+    buf: &'a mut String,
+) -> Result<Option<&'a str>, TableDiffError> {
+    if is_null {
+        return Ok(None);
+    }
+    buf.clear();
+    renderer.render_into(row, column, buf)?;
+    buf.push_str(suffix);
+    Ok(Some(buf.as_str()))
 }
 
 /// Compares every compared column over one row range of a partition through
-/// [`changed_mask`] and renders a record for each changed cell.
+/// [`changed_mask`] and builds columnar arrays for its changed cells.
+// `plan.column_rank` indexes a schema's compared columns, which fits `u32`.
+#[allow(clippy::cast_possible_truncation)]
 fn emit_row_range(
     plans: &[ColumnPlan],
     right_rows: &UInt32Array,
@@ -3679,16 +3702,29 @@ fn emit_row_range(
     opts: &FormatOptions<'_>,
     lo: usize,
     hi: usize,
-) -> Result<Vec<CellRecord>, TableDiffError> {
+) -> Result<WorkerCells, TableDiffError> {
     let right_rows = right_rows.slice(lo, hi - lo);
-    let mut records = Vec::new();
+    let initial = right_rows.len();
+    let mut gidx = Vec::with_capacity(initial);
+    let mut crank = Vec::with_capacity(initial);
+    let mut builders = CellColumnBuilders::with_capacity(initial);
+    let mut old_buf = String::new();
+    let mut new_buf = String::new();
+
     for plan in plans {
-        let left_renderer = SideRenderer::new(&plan.left_render, opts)?;
-        let right_renderer = SideRenderer::new(&plan.right_render, opts)?;
         let mask = accum!(
             "cell: changed mask, summed over threads",
             changed_mask(plan, hasher, lo, &right_rows)?
         );
+        let count = mask.count_set_bits();
+        if count == 0 {
+            continue;
+        }
+        let left_renderer = SideRenderer::new(&plan.left_render, opts)?;
+        let right_renderer = SideRenderer::new(&plan.right_render, opts)?;
+        gidx.reserve(count);
+        crank.reserve(count);
+        let column_rank = plan.column_rank as u32;
         for i in mask.set_indices() {
             let row = lo + i;
             let right_row = right_rows.value(i) as usize;
@@ -3703,28 +3739,88 @@ fn emit_row_range(
             } else {
                 CHANGE_VALUE
             };
-            let old_value = if left_null {
-                None
-            } else {
-                Some(left_renderer.render(row, &plan.name)? + &plan.left_suffix)
-            };
-            let new_value = if right_null {
-                None
-            } else {
-                Some(right_renderer.render(right_row, &plan.name)? + &plan.right_suffix)
-            };
-            check_distinct_renderings(change, old_value.as_ref(), new_value.as_ref(), &plan.name)?;
-            records.push(CellRecord {
-                left_row: left_global_index[row],
-                column_rank: plan.column_rank,
-                column: plan.name.clone(),
-                old_value,
-                new_value,
-                change,
-            });
+            let old_opt = render_side(
+                left_null,
+                &left_renderer,
+                row,
+                &plan.name,
+                &plan.left_suffix,
+                &mut old_buf,
+            )?;
+            let new_opt = render_side(
+                right_null,
+                &right_renderer,
+                right_row,
+                &plan.name,
+                &plan.right_suffix,
+                &mut new_buf,
+            )?;
+            check_distinct_renderings(change, old_opt, new_opt, &plan.name)?;
+            gidx.push(left_global_index[row]);
+            crank.push(column_rank);
+            builders.push(&plan.name, old_opt, new_opt, change);
         }
     }
-    Ok(records)
+    Ok(builders.finish(gidx, crank))
+}
+
+const PARALLEL_KEY_RENDER_MIN_ROWS: usize = 4_096;
+const PARALLEL_KEY_RENDER_CHUNK_ROWS: usize = 1_024;
+
+fn worker_count(rows: usize, min_rows: usize, chunk_rows: usize, threads: usize) -> usize {
+    if rows < min_rows || threads <= 1 {
+        1
+    } else {
+        threads.min(rows / chunk_rows).max(1)
+    }
+}
+
+fn render_key_range(
+    decoded_column: &ArrayRef,
+    render: &ArrayRef,
+    column_name: &str,
+    range: std::ops::Range<usize>,
+) -> Result<ArrayRef, TableDiffError> {
+    let opts = FormatOptions::default();
+    let renderer = SideRenderer::new(render, &opts)?;
+    let len = range.len();
+    let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
+    let mut buf = String::new();
+    for row in range {
+        if cell_is_null(decoded_column, row) {
+            builder.append_null();
+        } else {
+            buf.clear();
+            renderer.render_into(row, column_name, &mut buf)?;
+            builder.append_value(&buf);
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn render_key_column(
+    decoded_column: &ArrayRef,
+    render: &ArrayRef,
+    column_name: &str,
+    num_rows: usize,
+    workers: usize,
+) -> Result<ArrayRef, TableDiffError> {
+    if workers <= 1 {
+        return render_key_range(decoded_column, render, column_name, 0..num_rows);
+    }
+    let chunk = num_rows.div_ceil(workers);
+    let parts = std::thread::scope(|scope| {
+        let handles = (0..num_rows)
+            .step_by(chunk)
+            .map(|lo| {
+                let hi = (lo + chunk).min(num_rows);
+                scope.spawn(move || render_key_range(decoded_column, render, column_name, lo..hi))
+            })
+            .collect();
+        join_results(handles)
+    })?;
+    let refs: Vec<&dyn Array> = parts.iter().map(AsRef::as_ref).collect();
+    arrow_select::concat::concat(&refs).map_err(|e| read_error(&e))
 }
 
 /// Renders each changed left row's key columns to a nullable string array per
@@ -3734,23 +3830,28 @@ fn emit_row_range(
 fn render_key_arrays(
     left_keys: &RecordBatch,
     key_count: usize,
+    threads: usize,
 ) -> Result<Vec<ArrayRef>, TableDiffError> {
-    let opts = FormatOptions::default();
+    let num_rows = left_keys.num_rows();
+    let workers = worker_count(
+        num_rows,
+        PARALLEL_KEY_RENDER_MIN_ROWS,
+        PARALLEL_KEY_RENDER_CHUNK_ROWS,
+        threads,
+    );
+    let schema = left_keys.schema();
     let mut columns = Vec::with_capacity(key_count);
     for position in 0..key_count {
         let decoded_column = decoded(left_keys.column(position))?;
         let (render, _suffix) = prepare_render(&decoded_column, None)?;
-        let renderer = SideRenderer::new(&render, &opts)?;
-        let column_name = left_keys.schema().field(position).name().clone();
-        let mut builder = StringBuilder::new();
-        for row in 0..left_keys.num_rows() {
-            if cell_is_null(&decoded_column, row) {
-                builder.append_null();
-            } else {
-                builder.append_value(renderer.render(row, &column_name)?);
-            }
-        }
-        columns.push(Arc::new(builder.finish()) as ArrayRef);
+        let column_name = schema.field(position).name();
+        columns.push(render_key_column(
+            &decoded_column,
+            &render,
+            column_name,
+            num_rows,
+            workers,
+        )?);
     }
     Ok(columns)
 }
@@ -3840,14 +3941,25 @@ fn diff_members_parallel<L: TableInput, R: TableInput>(
     Ok([rows_removed, rows_added, duplicate_keys, cells_changed])
 }
 
+fn read_partition_pair(
+    left: &File,
+    right: &File,
+) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), TableDiffError> {
+    std::thread::scope(|scope| {
+        let right_handle = scope.spawn(|| read_partition_batches(right));
+        let left_batches = read_partition_batches(left);
+        let right_batches = match right_handle.join() {
+            Ok(result) => result,
+            Err(panic) => Err(worker_panic_error(&*panic)),
+        };
+        Ok((left_batches?, right_batches?))
+    })
+}
+
 /// The streaming, partitioned per-cell diff (the parallel path) over both
 /// sides' changed-row spills: processes one partition at a time across the
 /// workers and reassembles the output in [`diff_cells`]'s total order.
 /// Byte-identical to [`diff_cells`] at every thread count.
-// Cell counts (`column_rank`, cumulative partition bounds, the output position
-// range) are cast to `u32` under checks that the changed-row count and the total
-// cell count both fit `u32`.
-#[allow(clippy::cast_possible_truncation)]
 fn diff_cells_streaming(
     ctx: &CellDiff<'_>,
     left_spill: LeftSpill,
@@ -3872,27 +3984,27 @@ fn diff_cells_streaming(
 
     let key_renders = pass!(
         "cell: render sort keys",
-        render_key_arrays(&left_spill.left_keys, key_count)?
+        render_key_arrays(&left_spill.left_keys, key_count, ctx.threads)?
     );
 
-    let mut gidx: Vec<u32> = Vec::new();
-    let mut crank: Vec<u32> = Vec::new();
-    let mut bounds: Vec<u32> = Vec::with_capacity(partitions + 1);
-    bounds.push(0);
     let emit_plan = EmitPlan {
         order: &order,
         common_values: ctx.common_values,
         hasher: ctx.hasher,
         threads: ctx.threads,
     };
-    let mut cell_columns = CellColumns::with_partitions(partitions);
+    let mut chunks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut cell_columns = CellColumns::with_capacity(partitions);
+    let mut total_cells: usize = 0;
     pass!("cell: partition read-back and render", {
         for partition in 0..partitions {
-            let (left_batches, right_batches) = accum!("cell: partition read-back", {
-                let left_batches = read_partition_batches(&left_spill.spill.files[partition])?;
-                let right_batches = read_partition_batches(&right_spill.files[partition])?;
-                (left_batches, right_batches)
-            });
+            let (left_batches, right_batches) = accum!(
+                "cell: partition read-back",
+                read_partition_pair(
+                    &left_spill.spill.files[partition],
+                    &right_spill.files[partition],
+                )?
+            );
             let data = PartitionData {
                 left_batches: &left_batches,
                 left_key_hashes: &left_spill.spill.key_hashes[partition],
@@ -3900,22 +4012,18 @@ fn diff_cells_streaming(
                 right_batches: &right_batches,
                 right_key_hashes: &right_spill.key_hashes[partition],
             };
-            let records = accum!(
+            let emitted = accum!(
                 "cell: compare and render",
                 emit_partition(&data, &emit_plan)?
             );
-            let mut part = CellColumnBuilders::with_capacity(records.len());
-            for record in records {
-                gidx.push(record.left_row);
-                crank.push(record.column_rank as u32);
-                part.push(&record);
+            for chunk in emitted {
+                total_cells = total_cells.saturating_add(chunk.gidx.len());
+                chunks.push(cell_columns.push_chunk(chunk));
             }
             // The total cell count must also fit the `u32` output positions.
-            if gidx.len() > u32::MAX as usize {
-                return Err(TableDiffError::TooManyChangedRows { rows: gidx.len() });
+            if u32::try_from(total_cells).is_err() {
+                return Err(TableDiffError::TooManyChangedRows { rows: total_cells });
             }
-            cell_columns.push_partition(part);
-            bounds.push(gidx.len() as u32);
         }
     });
     // The spilled value rows and their key hashes are no longer needed; freeing
@@ -3923,82 +4031,296 @@ fn diff_cells_streaming(
     drop(right_spill);
     let reorder = Reorder {
         key_renders,
-        gidx,
-        crank,
-        bounds,
+        chunks,
+        total_cells,
         cell_columns,
         left_keys: left_spill.left_keys,
     };
     pass!(
         "cell: sort and interleave",
-        reorder_output(reorder, ctx.key_output_types, &out_schema)
+        reorder_output(reorder, ctx.key_output_types, &out_schema, ctx.threads)
     )
 }
 
-/// The output columns and the keys the final reorder needs.
+const PARALLEL_SORT_MIN_LEN: usize = 8_192;
+const PARALLEL_INTERLEAVE_MIN_ROWS: usize = 4_096;
+
+fn merge_sorted<T: Copy>(
+    left: &[T],
+    right: &[T],
+    out: &mut [T],
+    cmp: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync),
+) {
+    let (mut li, mut ri, mut oi) = (0, 0, 0);
+    while li < left.len() && ri < right.len() {
+        if cmp(&left[li], &right[ri]) == std::cmp::Ordering::Greater {
+            out[oi] = right[ri];
+            ri += 1;
+        } else {
+            out[oi] = left[li];
+            li += 1;
+        }
+        oi += 1;
+    }
+    if li < left.len() {
+        out[oi..].copy_from_slice(&left[li..]);
+    } else {
+        out[oi..].copy_from_slice(&right[ri..]);
+    }
+}
+
+/// Sorts `slice` in parallel when `slice.len() >= PARALLEL_SORT_MIN_LEN` and
+/// `threads > 1`, splitting into sorted runs and merging them pairwise.
+fn parallel_sort_by<T: Send + Sync + Copy>(
+    slice: &mut [T],
+    threads: usize,
+    cmp: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync),
+) {
+    let n = slice.len();
+    let workers = worker_count(n, PARALLEL_SORT_MIN_LEN, PARALLEL_SORT_MIN_LEN / 2, threads);
+    if workers <= 1 {
+        slice.sort_unstable_by(cmp);
+        return;
+    }
+    let chunk = n.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for part in slice.chunks_mut(chunk) {
+            scope.spawn(move || part.sort_unstable_by(cmp));
+        }
+    });
+    let mut bounds: Vec<usize> = (0..n).step_by(chunk).collect();
+    bounds.push(n);
+
+    let mut scratch = slice.to_vec();
+    let (mut src, mut dst): (&mut [T], &mut [T]) = (slice, &mut scratch);
+    let mut in_scratch = false;
+    while bounds.len() > 2 {
+        let mut next_bounds = Vec::with_capacity(bounds.len().div_ceil(2) + 1);
+        next_bounds.push(0);
+        let src_ref: &[T] = src;
+        let mut dst_rest: &mut [T] = dst;
+        let mut pairs = Vec::with_capacity(bounds.len() / 2);
+        let mut run = 0;
+        for triple in bounds.windows(3).step_by(2) {
+            let (a, mid, b) = (triple[0], triple[1], triple[2]);
+            let (out, tail) = dst_rest.split_at_mut(b - a);
+            pairs.push((&src_ref[a..mid], &src_ref[mid..b], out));
+            dst_rest = tail;
+            next_bounds.push(b);
+            run += 2;
+        }
+        if !dst_rest.is_empty() {
+            dst_rest.copy_from_slice(&src_ref[bounds[run]..]);
+            next_bounds.push(n);
+        }
+        std::thread::scope(|scope| {
+            for (left, right, out) in pairs {
+                scope.spawn(move || merge_sorted(left, right, out, cmp));
+            }
+        });
+        bounds = next_bounds;
+        std::mem::swap(&mut src, &mut dst);
+        in_scratch = !in_scratch;
+    }
+    if in_scratch {
+        slice.copy_from_slice(&scratch);
+    }
+}
+
+/// Orders `0..num_rows` by `(key_renders[row], row)` and returns each row's
+/// rank in that total order.
+// `num_rows` fits `u32`, checked in `diff_members_parallel`.
+#[allow(clippy::cast_possible_truncation)]
+fn compute_row_ranks(key_renders: &[ArrayRef], num_rows: usize, threads: usize) -> Vec<u32> {
+    let mut row_order: Vec<u32> = (0..num_rows as u32).collect();
+    parallel_sort_by(&mut row_order, threads, &|&a, &b| {
+        cmp_key_rows(key_renders, a as usize, b as usize).then(a.cmp(&b))
+    });
+    let mut row_rank = vec![0u32; num_rows];
+    for (rank, &row) in row_order.iter().enumerate() {
+        row_rank[row as usize] = rank as u32;
+    }
+    row_rank
+}
+
+fn sort_row_cranks(cranks: &mut [u32], sources: &mut [(usize, usize)]) {
+    for i in 1..cranks.len() {
+        for j in (1..=i).rev() {
+            if cranks[j - 1] <= cranks[j] {
+                break;
+            }
+            cranks.swap(j - 1, j);
+            sources.swap(j - 1, j);
+        }
+    }
+}
+
+/// Counting-scatters every emitted cell into `row_rank` order and orders each
+/// row's cells by `crank`, returning the `(chunk_idx, local_row)` sources for
+/// `interleave` and the `key_take` indices into `left_keys`.
+fn scatter_cells(
+    chunks: Vec<(Vec<u32>, Vec<u32>)>,
+    row_rank: &[u32],
+    total: usize,
+) -> (Vec<(usize, usize)>, UInt32Array) {
+    let num_rows = row_rank.len();
+    let mut offsets = vec![0usize; num_rows + 1];
+    for (chunk_gidx, _) in &chunks {
+        for &g in chunk_gidx {
+            offsets[row_rank[g as usize] as usize + 1] += 1;
+        }
+    }
+    for r in 1..=num_rows {
+        offsets[r] += offsets[r - 1];
+    }
+    let mut cursor = offsets[..num_rows].to_vec();
+    let mut sources = vec![(0usize, 0usize); total];
+    let mut key_take = vec![0u32; total];
+    let mut cranks = vec![0u32; total];
+    for (chunk_idx, (chunk_gidx, chunk_crank)) in chunks.into_iter().enumerate() {
+        for (local_row, (g, c)) in chunk_gidx.into_iter().zip(chunk_crank).enumerate() {
+            let r = row_rank[g as usize] as usize;
+            let pos = cursor[r];
+            cursor[r] = pos + 1;
+            sources[pos] = (chunk_idx, local_row);
+            key_take[pos] = g;
+            cranks[pos] = c;
+        }
+    }
+    drop(cursor);
+    for bounds in offsets.windows(2) {
+        let (lo, hi) = (bounds[0], bounds[1]);
+        sort_row_cranks(&mut cranks[lo..hi], &mut sources[lo..hi]);
+    }
+    (sources, UInt32Array::from(key_take))
+}
+
+enum OutputJob<'a> {
+    Key(&'a ArrayRef, &'a DataType),
+    Cell(Vec<ArrayRef>),
+}
+
+fn run_output_job(
+    job: OutputJob<'_>,
+    key_take: &UInt32Array,
+    sources: &[(usize, usize)],
+) -> Result<ArrayRef, TableDiffError> {
+    match job {
+        OutputJob::Key(column, output_type) => {
+            let decoded_column = decoded(column)?;
+            let cast =
+                arrow_cast::cast(&decoded_column, output_type).map_err(|e| read_error(&e))?;
+            arrow_select::take::take(&cast, key_take, None).map_err(|e| read_error(&e))
+        }
+        OutputJob::Cell(parts) => {
+            let refs: Vec<&dyn Array> = parts.iter().map(AsRef::as_ref).collect();
+            arrow_select::interleave::interleave(&refs, sources).map_err(|e| read_error(&e))
+        }
+    }
+}
+
+fn build_output_columns(
+    left_keys: &RecordBatch,
+    key_output_types: &[DataType],
+    key_take: &UInt32Array,
+    cell_columns: CellColumns,
+    sources: &[(usize, usize)],
+    threads: usize,
+) -> Result<Vec<ArrayRef>, TableDiffError> {
+    let mut jobs: Vec<OutputJob<'_>> = Vec::with_capacity(key_output_types.len() + 4);
+    for (position, output_type) in key_output_types.iter().enumerate() {
+        jobs.push(OutputJob::Key(left_keys.column(position), output_type));
+    }
+    jobs.push(OutputJob::Cell(cell_columns.column));
+    jobs.push(OutputJob::Cell(cell_columns.old_value));
+    jobs.push(OutputJob::Cell(cell_columns.new_value));
+    jobs.push(OutputJob::Cell(cell_columns.change));
+
+    let workers =
+        worker_count(sources.len(), PARALLEL_INTERLEAVE_MIN_ROWS, 1, threads).min(jobs.len());
+    if workers <= 1 {
+        return jobs
+            .into_iter()
+            .map(|job| run_output_job(job, key_take, sources))
+            .collect();
+    }
+    let queue = Mutex::new(jobs.into_iter().enumerate());
+    let parts = std::thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<(usize, ArrayRef)>, TableDiffError> {
+                    let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let mut done = Vec::new();
+                    while let Some((idx, job)) = next() {
+                        done.push((idx, run_output_job(job, key_take, sources)?));
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        join_results(handles)
+    })?;
+    let mut ordered: Vec<(usize, ArrayRef)> = parts.into_iter().flatten().collect();
+    ordered.sort_unstable_by_key(|&(idx, _)| idx);
+    Ok(ordered.into_iter().map(|(_, col)| col).collect())
+}
+
+/// The output columns and chunk index metadata the final reorder needs.
 struct Reorder {
     key_renders: Vec<ArrayRef>,
-    gidx: Vec<u32>,
-    crank: Vec<u32>,
-    bounds: Vec<u32>,
+    chunks: Vec<(Vec<u32>, Vec<u32>)>,
+    total_cells: usize,
     cell_columns: CellColumns,
     left_keys: RecordBatch,
 }
 
 /// Sorts the emitted cells into the output's total order and builds the output
 /// batch: the typed key columns `take`n from `left_keys`, then the four cell
-/// columns `interleave`d from their per-partition arrays.
-// The output position range is cast to `u32`; the caller has checked the total
-// cell count fits `u32`.
-#[allow(clippy::cast_possible_truncation)]
+/// columns `interleave`d from their per-worker arrays.
 fn reorder_output(
     r: Reorder,
     key_output_types: &[DataType],
     out_schema: &SchemaRef,
+    threads: usize,
 ) -> Result<RecordBatch, TableDiffError> {
     let Reorder {
         key_renders,
-        gidx,
-        crank,
-        bounds,
+        chunks,
+        total_cells,
         cell_columns,
         left_keys,
     } = r;
-    let total = gidx.len();
-    let mut order_out: Vec<u32> = (0..total as u32).collect();
-    order_out.sort_by(|&a, &b| {
-        let (ai, bi) = (gidx[a as usize] as usize, gidx[b as usize] as usize);
-        cmp_key_rows(&key_renders, ai, bi)
-            .then(crank[a as usize].cmp(&crank[b as usize]))
-            .then(gidx[a as usize].cmp(&gidx[b as usize]))
-    });
-    drop(key_renders);
-
-    // Map each output position to its (partition, row-in-partition) source, so
-    // the four cell columns are reordered with one `interleave` each.
-    let sources: Vec<(usize, usize)> = order_out
-        .iter()
-        .map(|&pos| {
-            let partition = bounds.partition_point(|&b| b <= pos) - 1;
-            (partition, (pos - bounds[partition]) as usize)
-        })
-        .collect();
-    let key_take = UInt32Array::from_iter_values(order_out.iter().map(|&i| gidx[i as usize]));
-    drop(order_out);
-
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(key_output_types.len() + 4);
-    for (position, output_type) in key_output_types.iter().enumerate() {
-        let decoded_column = decoded(left_keys.column(position))?;
-        let cast = arrow_cast::cast(&decoded_column, output_type).map_err(|e| read_error(&e))?;
-        let taken = arrow_select::take::take(&cast, &key_take, None).map_err(|e| read_error(&e))?;
-        columns.push(taken);
+    if total_cells == 0 {
+        return Ok(RecordBatch::new_empty(out_schema.clone()));
     }
-    cell_columns.reorder_into(&sources, &mut columns)?;
+    let row_rank = compute_row_ranks(&key_renders, left_keys.num_rows(), threads);
+    drop(key_renders);
+    let (sources, key_take) = scatter_cells(chunks, &row_rank, total_cells);
+    drop(row_rank);
+    let columns = build_output_columns(
+        &left_keys,
+        key_output_types,
+        &key_take,
+        cell_columns,
+        &sources,
+        threads,
+    )?;
     RecordBatch::try_new(out_schema.clone(), columns).map_err(|e| read_error(&e))
 }
 
-/// The per-partition builders for the four non-key output columns of one
-/// partition (`column`, `old_value`, `new_value`, `change`).
+/// One worker's emitted changed cells in columnar form, with each cell's global
+/// left-row index and column rank.
+struct WorkerCells {
+    gidx: Vec<u32>,
+    crank: Vec<u32>,
+    column: ArrayRef,
+    old_value: ArrayRef,
+    new_value: ArrayRef,
+    change: ArrayRef,
+}
+
+/// Per-worker builders for the four non-key output columns (`column`,
+/// `old_value`, `new_value`, `change`).
 struct CellColumnBuilders {
     column: StringBuilder,
     old_value: StringBuilder,
@@ -4008,30 +4330,36 @@ struct CellColumnBuilders {
 
 impl CellColumnBuilders {
     fn with_capacity(rows: usize) -> Self {
+        let data = rows.saturating_mul(8);
         Self {
-            column: StringBuilder::with_capacity(rows, 0),
-            old_value: StringBuilder::with_capacity(rows, 0),
-            new_value: StringBuilder::with_capacity(rows, 0),
-            change: StringBuilder::with_capacity(rows, 0),
+            column: StringBuilder::with_capacity(rows, data),
+            old_value: StringBuilder::with_capacity(rows, data),
+            new_value: StringBuilder::with_capacity(rows, data),
+            change: StringBuilder::with_capacity(rows, data),
         }
     }
 
-    fn push(&mut self, record: &CellRecord) {
-        self.column.append_value(&record.column);
-        match &record.old_value {
-            Some(value) => self.old_value.append_value(value),
-            None => self.old_value.append_null(),
+    fn push(&mut self, column: &str, old: Option<&str>, new: Option<&str>, change: &str) {
+        self.column.append_value(column);
+        self.old_value.append_option(old);
+        self.new_value.append_option(new);
+        self.change.append_value(change);
+    }
+
+    fn finish(mut self, gidx: Vec<u32>, crank: Vec<u32>) -> WorkerCells {
+        WorkerCells {
+            gidx,
+            crank,
+            column: Arc::new(self.column.finish()),
+            old_value: Arc::new(self.old_value.finish()),
+            new_value: Arc::new(self.new_value.finish()),
+            change: Arc::new(self.change.finish()),
         }
-        match &record.new_value {
-            Some(value) => self.new_value.append_value(value),
-            None => self.new_value.append_null(),
-        }
-        self.change.append_value(record.change);
     }
 }
 
-/// The four non-key output columns, one exactly-sized array per partition,
-/// reordered into the sorted output one column at a time.
+/// The four non-key output columns, one array per non-empty worker chunk,
+/// interleaved into the sorted output in [`reorder_output`].
 struct CellColumns {
     column: Vec<ArrayRef>,
     old_value: Vec<ArrayRef>,
@@ -4040,39 +4368,21 @@ struct CellColumns {
 }
 
 impl CellColumns {
-    fn with_partitions(partitions: usize) -> Self {
+    fn with_capacity(chunks: usize) -> Self {
         Self {
-            column: Vec::with_capacity(partitions),
-            old_value: Vec::with_capacity(partitions),
-            new_value: Vec::with_capacity(partitions),
-            change: Vec::with_capacity(partitions),
+            column: Vec::with_capacity(chunks),
+            old_value: Vec::with_capacity(chunks),
+            new_value: Vec::with_capacity(chunks),
+            change: Vec::with_capacity(chunks),
         }
     }
 
-    fn push_partition(&mut self, mut part: CellColumnBuilders) {
-        self.column.push(Arc::new(part.column.finish()));
-        self.old_value.push(Arc::new(part.old_value.finish()));
-        self.new_value.push(Arc::new(part.new_value.finish()));
-        self.change.push(Arc::new(part.change.finish()));
-    }
-
-    /// Interleaves each column's per-partition arrays into the sorted output.
-    /// The four columns' per-partition sources together are one copy of the
-    /// output and the built columns accumulate to another, so the reorder holds
-    /// about twice the output; each column's sources drop once it is interleaved.
-    fn reorder_into(
-        self,
-        sources: &[(usize, usize)],
-        out: &mut Vec<ArrayRef>,
-    ) -> Result<(), TableDiffError> {
-        for parts in [self.column, self.old_value, self.new_value, self.change] {
-            let refs: Vec<&dyn Array> = parts.iter().map(AsRef::as_ref).collect();
-            let reordered =
-                arrow_select::interleave::interleave(&refs, sources).map_err(|e| read_error(&e))?;
-            drop(refs);
-            out.push(reordered);
-        }
-        Ok(())
+    fn push_chunk(&mut self, chunk: WorkerCells) -> (Vec<u32>, Vec<u32>) {
+        self.column.push(chunk.column);
+        self.old_value.push(chunk.old_value);
+        self.new_value.push(chunk.new_value);
+        self.change.push(chunk.change);
+        (chunk.gidx, chunk.crank)
     }
 }
 
@@ -4831,36 +5141,29 @@ mod tests {
 
     #[test]
     fn render_duration_produces_iso_seconds() {
-        use super::render_duration;
-        assert_eq!(render_duration(3600, TimeUnit::Second), "PT3600S");
-        assert_eq!(render_duration(1, TimeUnit::Millisecond), "PT0.001S");
-        assert_eq!(render_duration(1500, TimeUnit::Millisecond), "PT1.5S");
-        assert_eq!(
-            render_duration(1_500_000_000, TimeUnit::Nanosecond),
-            "PT1.5S"
-        );
-        assert_eq!(render_duration(-1, TimeUnit::Second), "-PT1S");
-        assert_eq!(render_duration(-1500, TimeUnit::Millisecond), "-PT1.5S");
-        assert_eq!(render_duration(0, TimeUnit::Second), "PT0S");
+        let render = |raw, unit| {
+            let mut out = String::new();
+            super::write_duration(raw, unit, &mut out);
+            out
+        };
+        assert_eq!(render(3600, TimeUnit::Second), "PT3600S");
+        assert_eq!(render(1, TimeUnit::Millisecond), "PT0.001S");
+        assert_eq!(render(1500, TimeUnit::Millisecond), "PT1.5S");
+        assert_eq!(render(1_500_000_000, TimeUnit::Nanosecond), "PT1.5S");
+        assert_eq!(render(-1, TimeUnit::Second), "-PT1S");
+        assert_eq!(render(-1500, TimeUnit::Millisecond), "-PT1.5S");
+        assert_eq!(render(0, TimeUnit::Second), "PT0S");
     }
 
     #[test]
     fn equal_renderings_for_a_value_change_are_a_typed_error() {
-        let same = Some("x".to_string());
-        let error = super::check_distinct_renderings(
-            super::CHANGE_VALUE,
-            same.as_ref(),
-            same.as_ref(),
-            "c",
-        )
-        .unwrap_err();
+        let same = Some("x");
+        let error =
+            super::check_distinct_renderings(super::CHANGE_VALUE, same, same, "c").unwrap_err();
         assert!(matches!(&error, TableDiffError::EqualRenderings { column } if column == "c"));
         // A type change may legitimately render alike (an aware/naive timestamp
         // of the same instant), so the guard only fires for value_changed.
-        assert!(
-            super::check_distinct_renderings(super::CHANGE_TYPE, same.as_ref(), same.as_ref(), "c")
-                .is_ok()
-        );
+        assert!(super::check_distinct_renderings(super::CHANGE_TYPE, same, same, "c").is_ok());
     }
 
     #[test]
@@ -8922,6 +9225,217 @@ mod fused_tests {
             true,
         );
         assert!(matches!(result, Err(TableDiffError::WorkerPanicked { .. })));
+    }
+
+    #[test]
+    fn worker_count_respects_threshold_chunk_and_thread_bounds() {
+        assert_eq!(super::worker_count(4_095, 4_096, 1_024, 8), 1);
+        assert_eq!(super::worker_count(4_096, 4_096, 1_024, 1), 1);
+        assert_eq!(super::worker_count(4_096, 4_096, 1_024, 8), 4);
+        assert_eq!(super::worker_count(10_000, 4_096, 1_024, 6), 6);
+        assert_eq!(super::worker_count(5_000, 4_096, 10_000, 4), 1);
+    }
+
+    #[test]
+    fn parallel_sort_by_matches_std_sort_across_edge_cases_and_thread_counts() {
+        let cmp = |a: &(u32, u32), b: &(u32, u32)| a.0.cmp(&b.0).then(a.1.cmp(&b.1));
+
+        let mut empty: Vec<(u32, u32)> = Vec::new();
+        super::parallel_sort_by(&mut empty, 4, &cmp);
+        assert!(empty.is_empty());
+
+        let mut single = vec![(7u32, 0u32)];
+        super::parallel_sort_by(&mut single, 4, &cmp);
+        assert_eq!(single, [(7, 0)]);
+
+        let n: u32 = 40_000;
+        let sorted: Vec<(u32, u32)> = (0..n).map(|i| (i / 4, i)).collect();
+        let reversed: Vec<(u32, u32)> = sorted.iter().rev().copied().collect();
+        let scrambled: Vec<(u32, u32)> = (0..n)
+            .map(|i| (i.wrapping_mul(2_654_435_761) % 97, i))
+            .collect();
+
+        for base in [&sorted, &reversed, &scrambled] {
+            let mut expected = base.clone();
+            expected.sort_by(cmp);
+            for threads in [1usize, 2, 3, 4, 8] {
+                let mut actual = base.clone();
+                super::parallel_sort_by(&mut actual, threads, &cmp);
+                assert_eq!(actual, expected, "threads={threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_cells_orders_by_row_rank_and_sorts_out_of_order_cranks() {
+        let mut cranks = [2u32, 1, 2, 0];
+        let mut pairs = [(0, 10), (0, 20), (1, 30), (1, 40)];
+        super::sort_row_cranks(&mut cranks, &mut pairs);
+        assert_eq!(cranks, [0, 1, 2, 2]);
+        assert_eq!(pairs, [(1, 40), (0, 20), (0, 10), (1, 30)]);
+
+        // Row ranks: gidx 0 -> rank 2, gidx 1 -> rank 0 (unused), gidx 2 -> rank 1.
+        let row_rank = [2u32, 0, 1];
+        // Chunk 0 and chunk 1 deliver cells for gidx 0 and 2 with scrambled cranks.
+        let chunks = vec![
+            (vec![0u32, 2, 0], vec![3u32, 2, 1]),
+            (vec![2u32, 0, 0], vec![0u32, 2, 0]),
+        ];
+        let (sources, key_take) = super::scatter_cells(chunks, &row_rank, 6);
+        assert_eq!(sources, [(1, 0), (0, 1), (1, 2), (0, 2), (1, 1), (0, 0)]);
+        assert_eq!(
+            key_take,
+            arrow_array::UInt32Array::from(vec![2u32, 2, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn render_key_arrays_parallel_matches_sequential_above_threshold() {
+        let rows = 5_000usize;
+        let sch = Arc::new(Schema::new(vec![
+            Field::new("k_int", DataType::Int64, true),
+            Field::new(
+                "k_dur",
+                DataType::Duration(arrow_schema::TimeUnit::Millisecond),
+                true,
+            ),
+        ]));
+        let ints: Int64Array = (0..rows)
+            .map(|i| (!i.is_multiple_of(13)).then(|| i64::try_from(i).unwrap()))
+            .collect();
+        let durs: arrow_array::DurationMillisecondArray = (0..rows)
+            .map(|i| (!i.is_multiple_of(17)).then(|| i64::try_from(i).unwrap() * 250 - 500))
+            .collect();
+        let batch = RecordBatch::try_new(sch, vec![Arc::new(ints), Arc::new(durs)]).unwrap();
+        let seq = super::render_key_arrays(&batch, 2, 1).unwrap();
+        let par = super::render_key_arrays(&batch, 2, 4).unwrap();
+        assert_eq!(par, seq);
+    }
+
+    #[test]
+    fn reorder_output_returns_empty_batch_when_no_cells_emitted() {
+        let key_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let left_keys = RecordBatch::try_new(
+            key_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let key_renders = super::render_key_arrays(&left_keys, 1, 2).unwrap();
+        let out_schema = super::cells_changed_schema(&key_schema, &["id".to_string()]);
+        let reorder = super::Reorder {
+            key_renders,
+            chunks: Vec::new(),
+            total_cells: 0,
+            cell_columns: super::CellColumns::with_capacity(0),
+            left_keys,
+        };
+        let batch = super::reorder_output(reorder, &[DataType::Int64], &out_schema, 4).unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(batch.schema(), out_schema);
+    }
+
+    #[test]
+    fn streaming_cell_pass_matches_sequential_above_parallel_thresholds() {
+        super::MIN_PARALLEL_ROWS_OVERRIDE.with(|gate| gate.set(Some(0)));
+        let rows = 9_000usize;
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Utf8, true),
+            Field::new("k2", DataType::Int64, false),
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Utf8, true),
+            Field::new("k2", DataType::Int64, false),
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Utf8, true),
+        ]));
+        let make_batches = |is_right: bool, sch: &SchemaRef| -> Vec<RecordBatch> {
+            let chunk_size = 1_500usize;
+            (0..rows)
+                .step_by(chunk_size)
+                .map(|start| {
+                    let end = (start + chunk_size).min(rows);
+                    let k1: StringArray = (start..end)
+                        .map(|i| {
+                            let idx = (i * 7_919) % rows;
+                            (!idx.is_multiple_of(50)).then(|| format!("k{:05}", idx % 1_000))
+                        })
+                        .collect();
+                    let k2: Int64Array = (start..end)
+                        .map(|i| i64::try_from((i * 7_919) % rows).unwrap())
+                        .collect();
+                    let a: Int64Array = (start..end)
+                        .map(|i| {
+                            let v = i64::try_from(i).unwrap();
+                            if is_right {
+                                (!i.is_multiple_of(5)).then_some(v + 1)
+                            } else {
+                                (!i.is_multiple_of(7)).then_some(v)
+                            }
+                        })
+                        .collect();
+                    let b: StringArray = (start..end)
+                        .map(|i| {
+                            if is_right {
+                                (!i.is_multiple_of(6)).then(|| format!("r{i}"))
+                            } else {
+                                Some(format!("l{i}"))
+                            }
+                        })
+                        .collect();
+                    let c: ArrayRef = if is_right {
+                        Arc::new(
+                            (start..end)
+                                .map(|i| (!i.is_multiple_of(4)).then(|| format!("t{i}")))
+                                .collect::<StringArray>(),
+                        )
+                    } else {
+                        Arc::new(
+                            (start..end)
+                                .map(|i| (!i.is_multiple_of(4)).then(|| i64::try_from(i).unwrap()))
+                                .collect::<Int64Array>(),
+                        )
+                    };
+                    RecordBatch::try_new(
+                        sch.clone(),
+                        vec![Arc::new(k1), Arc::new(k2), Arc::new(a), Arc::new(b), c],
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        let left = MemoryInput::new(left_schema.clone(), make_batches(false, &left_schema));
+        let right = MemoryInput::new(right_schema.clone(), make_batches(true, &right_schema));
+        let keys = vec!["k1".to_string(), "k2".to_string()];
+
+        let seq = super::diff_rows(
+            &left,
+            &right,
+            &left_schema,
+            &right_schema,
+            &keys,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let before = super::cell_streaming_passes();
+        let par = super::diff_rows(
+            &left,
+            &right,
+            &left_schema,
+            &right_schema,
+            &keys,
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+        super::MIN_PARALLEL_ROWS_OVERRIDE.with(|gate| gate.set(None));
+
+        assert!(super::cell_streaming_passes() > before);
+        assert!(par.cells_changed.num_rows() > super::PARALLEL_INTERLEAVE_MIN_ROWS);
+        assert_eq!(par, seq);
+        assert_eq!(output_bytes(&par), output_bytes(&seq));
     }
 }
 
