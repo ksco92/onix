@@ -1493,11 +1493,7 @@ fn run_key_hash_worker<T, P>(
                 let prepared = prep(&batch, &key_hashes)?;
                 Ok((idx, batch, key_hashes, prepared))
             });
-        let failed = result.is_err();
         if back_tx.send(result).is_err() {
-            break;
-        }
-        if failed {
             break;
         }
     }
