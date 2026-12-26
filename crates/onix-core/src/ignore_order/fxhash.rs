@@ -22,11 +22,11 @@ pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxH
 /// `is_below_threshold_to_diff_deeper` merges sorted `str` keys without a table
 /// (`BTreeMap`/`BTreeSet` for non-`str` keys). Bound untrusted input regardless.
 ///
-/// `ItemKeyNode`/`DistNode` intern one level (`O(arity)` per lookup, `O(1)` via
-/// ids and `NodePtr` in `node_cache`); floats and `NodePtr` mix via
-/// [`mix_float_bits`](crate::lcs::mix_float_bits) (`NaN` folds in `ScalarItemKey`);
-/// `BigInt` costs `O(digits)` (including in `tuple_ids`); `ItemKeyNode::Object`
-/// hashes class name + attrs (shared `__name__` collides); `Opaque` compares id.
+/// `ItemKeyNode`/`DistNode` intern one level (`O(arity + bytes)` per lookup for
+/// string/`DistObjectClass` payloads; `O(1)` via ids and `NodePtr` in `node_cache`);
+/// floats and `NodePtr` mix via [`mix_float_bits`](crate::lcs::mix_float_bits)
+/// (`NaN` folds in `ScalarItemKey`); `BigInt` costs `O(digits)` (also `tuple_ids`);
+/// `ItemKeyNode::Object`/`Opaque` hash `__name__`/id, `DistNode::Object` `identity`+attrs.
 #[derive(Default)]
 pub(crate) struct FxHasher {
     pub(crate) hash: u64,

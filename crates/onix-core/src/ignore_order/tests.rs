@@ -3251,6 +3251,45 @@ fn distance_memo_only_caches_container_pairs_when_enabled() {
         0,
         "a disabled memo must never populate the distance cache"
     );
+
+    let mixed_c = cv(&json!(["anchor", [1, 2]]));
+    let mixed_s = cv(&json!(["anchor", "z"]));
+    for (left, right) in [(&mixed_c, &mixed_s), (&mixed_s, &mixed_c)] {
+        let mixed_memo = IgnoreOrderMemo::new();
+        crate::diff::diff_with_options_memo(left, right, &opts, &mixed_memo)
+            .expect("mixed diff succeeds");
+        assert_eq!(mixed_memo.cache_len(), 0);
+    }
+
+    let trial_a = cvec(&[json!([1, 2, 3]), json!([4, 5, 6])]);
+    let trial_b = cvec(&[json!([1, 2, 9]), json!([4, 5, 6])]);
+    let disabled_trial = IgnoreOrderMemo::disabled();
+    let _ = super::count_ignore_order_array_diff_leaves(
+        &trial_a,
+        &trial_b,
+        0,
+        DiffCtx {
+            opts: &opts,
+            memo: &disabled_trial,
+        },
+    )
+    .expect("disabled trial succeeds");
+    assert_eq!(disabled_trial.node_walk_count(), 13);
+
+    let paired_s = cvec(&[json!("anchor"), json!("z")]);
+    let paired_c = cvec(&[json!("anchor"), json!([null, null, null, null])]);
+    let enabled_trial = IgnoreOrderMemo::new();
+    let _ = super::count_ignore_order_array_diff_leaves(
+        &paired_s,
+        &paired_c,
+        0,
+        DiffCtx {
+            opts: &opts,
+            memo: &enabled_trial,
+        },
+    )
+    .expect("mixed paired trial succeeds");
+    assert_eq!(enabled_trial.node_walk_count(), 7);
 }
 
 // --- DistId interning stack safety ---
