@@ -3960,6 +3960,55 @@ fn read_partition_pair(
     })
 }
 
+struct CollectedCells {
+    chunks: Vec<(Vec<u32>, Vec<u32>)>,
+    cell_columns: CellColumns,
+    total_cells: usize,
+}
+
+fn collect_partition_cells(
+    left_spill: &LeftSpill,
+    right_spill: &SideSpill,
+    emit_plan: &EmitPlan<'_>,
+) -> Result<CollectedCells, TableDiffError> {
+    let partitions = left_spill.global_index.len();
+    let mut chunks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut cell_columns = CellColumns::with_capacity(partitions);
+    let mut total_cells: usize = 0;
+    for partition in 0..partitions {
+        if left_spill.spill.key_hashes[partition].is_empty() {
+            continue;
+        }
+        let (left_batches, right_batches) = accum!(
+            "cell: partition read-back",
+            read_partition_pair(
+                &left_spill.spill.files[partition],
+                &right_spill.files[partition],
+            )?
+        );
+        let data = PartitionData {
+            left_batches: &left_batches,
+            left_key_hashes: &left_spill.spill.key_hashes[partition],
+            left_global_index: &left_spill.global_index[partition],
+            right_batches: &right_batches,
+            right_key_hashes: &right_spill.key_hashes[partition],
+        };
+        let emitted = accum!(
+            "cell: compare and render",
+            emit_partition(&data, emit_plan)?
+        );
+        for chunk in emitted {
+            total_cells += chunk.gidx.len();
+            chunks.push(cell_columns.push_chunk(chunk));
+        }
+    }
+    Ok(CollectedCells {
+        chunks,
+        cell_columns,
+        total_cells,
+    })
+}
+
 /// The streaming, partitioned per-cell diff (the parallel path) over both
 /// sides' changed-row spills: processes one partition at a time across the
 /// workers and reassembles the output in [`diff_cells`]'s total order.
@@ -3976,60 +4025,27 @@ fn diff_cells_streaming(
         return Ok(RecordBatch::new_empty(out_schema));
     }
     let key_count = ctx.key.len();
-    let partitions = left_spill.global_index.len();
     let order = column_rank_order(ctx.left_schema, ctx.common_values)?;
-
     let key_renders = pass!(
         "cell: render sort keys",
         render_key_arrays(&left_spill.left_keys, key_count, ctx.threads)?
     );
-
     let emit_plan = EmitPlan {
         order: &order,
         common_values: ctx.common_values,
         hasher: ctx.hasher,
         threads: ctx.threads,
     };
-    let mut chunks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
-    let mut cell_columns = CellColumns::with_capacity(partitions);
-    let mut total_cells: usize = 0;
-    pass!("cell: partition read-back and render", {
-        for partition in 0..partitions {
-            if left_spill.spill.key_hashes[partition].is_empty() {
-                continue;
-            }
-            let (left_batches, right_batches) = accum!(
-                "cell: partition read-back",
-                read_partition_pair(
-                    &left_spill.spill.files[partition],
-                    &right_spill.files[partition],
-                )?
-            );
-            let data = PartitionData {
-                left_batches: &left_batches,
-                left_key_hashes: &left_spill.spill.key_hashes[partition],
-                left_global_index: &left_spill.global_index[partition],
-                right_batches: &right_batches,
-                right_key_hashes: &right_spill.key_hashes[partition],
-            };
-            let emitted = accum!(
-                "cell: compare and render",
-                emit_partition(&data, &emit_plan)?
-            );
-            for chunk in emitted {
-                total_cells += chunk.gidx.len();
-                chunks.push(cell_columns.push_chunk(chunk));
-            }
-        }
-    });
-    // The spilled value rows and their key hashes are no longer needed; freeing
-    // them before the reorder keeps the peak to the output plus its reorder.
+    let collected = pass!(
+        "cell: partition read-back and render",
+        collect_partition_cells(&left_spill, &right_spill, &emit_plan)?
+    );
     drop(right_spill);
     let reorder = Reorder {
         key_renders,
-        chunks,
-        total_cells,
-        cell_columns,
+        chunks: collected.chunks,
+        total_cells: collected.total_cells,
+        cell_columns: collected.cell_columns,
         left_keys: left_spill.left_keys,
     };
     pass!(

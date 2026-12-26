@@ -20,6 +20,19 @@ rules).
 | duckdb | 1.5.5 |
 | uv | 0.11.25 (Homebrew) |
 
+Table versions recorded in this file:
+
+| Section / table | `deepdiff-rs` |
+|---|---|
+| Narrow / Wide fixture pair results | `0.14.0` |
+| Thread-count scaling | `0.10.0` |
+| Per-pass profile — full-size fixtures | `0.14.0` |
+| Per-pass profile — 1M fixtures & proxy shapes | `0.19.0` |
+| Peak RSS by shape / Size-gate peek / Disk usage (decoded) | `0.13.0` |
+| Column-wise compare peak RSS (`wide`/`manycols`/`allchange`) | `0.13.0`, `0.14.0` |
+| Column-wise compare peak RSS (`int64diff`) | `0.17.0` |
+| Cell-pass memory / Polars-backed ceiling / Disk usage (undecoded) | `0.11.1` |
+
 ## Run procedure
 
 Methodology (subprocess isolation, fairness) is documented in `bench_tables.py`'s module docstring.
@@ -110,8 +123,8 @@ At 1M rows the row diff scales 2.85x from 1 to 18 threads, flattening past ~8. A
 ## Per-pass profile
 
 The numbers come from the committed `row_diff_profile` example (built with the `profile` feature;
-the commands are in `perf/arrow/README.md`'s "Profiling" section and the method in the example's
-module docstring). Every figure is the median of independent processes, each row's median taken on
+the commands are in `perf/arrow/README.md`'s "Profiling the row diff's passes" section and the
+method in the example's module docstring). Every figure is the median of independent processes, each
 its own, so a column's rows need not add up exactly, and each pass's share of the net wall is
 likewise the median of the per-process shares rather than a ratio of two medians. Each process runs
 a discarded warm-up diff, a timed uninstrumented diff, and an instrumented diff:
@@ -126,36 +139,35 @@ a discarded warm-up diff, a timed uninstrumented diff, and an instrumented diff:
   is `net wall` minus the sum of the passes: untimed code outside every pass, such as building the
   changed-key set and freeing each pass's state.
 
-### Real fixtures (file mode, 18 threads)
+### Full-size fixtures (file mode, 18 threads)
 
-Both parquet fixture pairs (`narrow`/`wide`, 1M and full) converted once to uncompressed Arrow IPC
-and read in file mode, as the Python bindings' input spool is. Full sizes are 37M rows (`narrow`)
-and 16.875M rows (`wide`).
+Both full-size parquet fixture pairs (`narrow` 37M rows, `wide` 16.875M rows) converted once to
+uncompressed Arrow IPC and read in file mode, as the Python bindings' input spool is.
 
-| Pass | narrow 1M | wide 1M | narrow full | wide full |
-| --- | --- | --- | --- | --- |
-| set-up | 0.000 (314) | 0.000 (1249) | 0.000 (1101) | 0.000 (6591) |
-| hash and classify | 0.066 (326) | 0.247 (1322) | 1.827 (3052) | 2.526 (6812) |
-| — spool decode (reader.next) | 0.031 | 0.110 | 1.175 | 1.673 |
-| — index left keys | 0.003 | 0.003 | 0.142 | 0.044 |
-| — spill route (take + cast), summed over threads | 0.001 | 0.119 | 0.062 | 2.053 |
-| — spill write, summed over threads | 0.001 | 0.031 | 0.007 | 0.607 |
-| — classify | 0.003 | 0.005 | 0.095 | 0.071 |
-| materialize and cell spill (left re-read) | 0.020 (326) | 0.105 (1396) | 0.510 (2424) | 1.107 (7748) |
-| — spool decode (reader.next) | 0.014 | 0.045 | 0.479 | 0.799 |
-| — spill route (take + cast), summed over threads | 0.002 | 0.109 | 0.047 | 1.977 |
-| — spill write, summed over threads | 0.001 | 0.031 | 0.007 | 0.506 |
-| materialize added (right candidates) | 0.000 (326) | 0.000 (1396) | 0.009 (2424) | 0.005 (7410) |
-| cell: render sort keys | 0.000 (326) | 0.024 (1396) | 0.016 (2425) | 0.335 (7569) |
-| cell: partition read-back and render | 0.011 (326) | 0.230 (1426) | 0.129 (2528) | 4.131 (9513) |
-| — cell: partition read-back | 0.001 | 0.055 | 0.020 | 0.801 |
-| — cell: changed mask, summed over threads | 0.004 | 0.293 | 0.063 | 4.610 |
-| — cell: compare and render | 0.009 | 0.118 | 0.062 | 2.412 |
-| cell: sort and interleave | 0.003 (326) | 0.191 (1463) | 0.105 (2535) | 3.263 (10144) |
-| passes sum | 0.100 | 0.808 | 2.586 | 11.313 |
-| net wall | 0.103 | 0.851 | 2.613 | 11.936 |
-| residual | 0.003 (3.0%) | 0.025 (3.2%) | 0.029 (1.1%) | 0.617 (5.2%) |
-| total wall (uninstrumented run) | 0.105 | 0.831 | 2.727 | 12.050 |
+| Pass | narrow full | wide full |
+| --- | --- | --- |
+| set-up | 0.000 (1101) | 0.000 (6591) |
+| hash and classify | 1.827 (3052) | 2.526 (6812) |
+| — spool decode (reader.next) | 1.175 | 1.673 |
+| — index left keys | 0.142 | 0.044 |
+| — spill route (take + cast), summed over threads | 0.062 | 2.053 |
+| — spill write, summed over threads | 0.007 | 0.607 |
+| — classify | 0.095 | 0.071 |
+| materialize and cell spill (left re-read) | 0.510 (2424) | 1.107 (7748) |
+| — spool decode (reader.next) | 0.479 | 0.799 |
+| — spill route (take + cast), summed over threads | 0.047 | 1.977 |
+| — spill write, summed over threads | 0.007 | 0.506 |
+| materialize added (right candidates) | 0.009 (2424) | 0.005 (7410) |
+| cell: render sort keys | 0.016 (2425) | 0.335 (7569) |
+| cell: partition read-back and render | 0.129 (2528) | 4.131 (9513) |
+| — cell: partition read-back | 0.020 | 0.801 |
+| — cell: changed mask, summed over threads | 0.063 | 4.610 |
+| — cell: compare and render | 0.062 | 2.412 |
+| cell: sort and interleave | 0.105 (2535) | 3.263 (10144) |
+| passes sum | 2.586 | 11.313 |
+| net wall | 2.613 | 11.936 |
+| residual | 0.029 (1.1%) | 0.617 (5.2%) |
+| total wall (uninstrumented run) | 2.727 | 12.050 |
 
 Measured on `deepdiff-rs` 0.14.0, 2026-09-24, 18 threads.
 
@@ -168,71 +180,42 @@ interleave (3.26 s) dominate. Each pass's median share of the net wall (narrow f
 hash and classify 70% / 21%, left re-read 19% / 9%, render sort keys 0.6% / 2.8%, read-back and
 render 5% / 34%, sort and interleave 4% / 28%.
 
-### Proxy shapes (generated mode, 1M rows, 18 threads)
+### 1M fixtures and proxy shapes (18 threads)
 
-Dependency-free proxies for a quick check without a fixture on disk, not the fixtures, so their
-walls do not match the real-fixture walls above; the shapes are defined in
-`crates/onix-arrow/examples/shared/gen_shapes.rs`. `spool write` is the IPC writer's time spooling
-both generated sides before the diff (file mode has no spool write). Medians of 5 processes per
-shape.
-
-| Pass | `linear` 1M | `manycols` 1M |
-| --- | --- | --- |
-| set-up | 0.000 (193) | 0.000 (2940) |
-| hash and classify | 0.020 (196) | 0.812 (4946) |
-| — spool decode (reader.next) | 0.002 | 0.417 |
-| — index left keys | 0.002 | 0.002 |
-| — spill route (take + cast), summed over threads | 0.000 | 0.592 |
-| — spill write, summed over threads | 0.000 | 0.162 |
-| — classify | 0.002 | 0.003 |
-| materialize and cell spill (left re-read) | 0.005 (196) | 0.529 (4992) |
-| — spool decode (reader.next) | 0.001 | 0.284 |
-| — spill route (take + cast), summed over threads | 0.000 | 0.469 |
-| — spill write, summed over threads | 0.000 | 0.149 |
-| materialize added (right candidates) | 0.000 (196) | 0.000 (2929) |
-| cell: render sort keys | 0.000 (196) | 0.020 (2930) |
-| cell: partition read-back and render | 0.005 (196) | 0.469 (2966) |
-| — cell: partition read-back | 0.000 | 0.344 |
-| — cell: changed mask, summed over threads | 0.000 | 0.291 |
-| — cell: compare and render | 0.004 | 0.076 |
-| cell: sort and interleave | 0.002 (196) | 0.087 (3107) |
-| passes sum | 0.032 | 1.925 |
-| net wall | 0.034 | 1.985 |
-| residual | 0.002 (4.5%) | 0.058 (2.9%) |
-| total wall (uninstrumented run) | 0.034 | 1.948 |
-| spool write | 0.002 | 0.330 |
-
-Measured on `deepdiff-rs` 0.14.0, 2026-09-24, 18 threads.
-
-### 1M fixtures and proxy shapes (0.19.0, 18 threads)
-
-Measured on `deepdiff-rs` 0.19.0 (columnar worker emission, concurrent partition read-back, parallel key rendering, parallel row-rank sort + counting scatter, and parallel output assembly), single run per shape after warm-up:
+Real 1M parquet fixture pairs (`narrow` and `wide`) converted once to uncompressed Arrow IPC in file
+mode, alongside dependency-free generated proxies defined in
+`crates/onix-arrow/examples/shared/gen_shapes.rs` (`1000000 linear 18` and
+`1000000 manycols 18 34 64`: 34 value columns × 64 B). `spool write` is the IPC writer's time
+spooling both generated sides before the diff (file mode has no spool write). Medians of 5
+independent processes per shape.
 
 | Pass | `narrow` 1M (file) | `wide` 1M (file) | `linear` 1M (gen) | `manycols` 1M (gen) |
 | --- | --- | --- | --- | --- |
-| set-up | 0.000 (256) | 0.000 (1157) | 0.000 (142) | 0.000 (5663) |
-| hash and classify | 0.044 (262) | 0.188 (1230) | 0.018 (149) | 0.670 (5715) |
-| — spool decode (reader.next) | 0.027 | 0.093 | 0.002 | 0.390 |
-| — index left keys | 0.002 | 0.001 | 0.001 | 0.001 |
-| — spill route (take + cast), summed over threads | 0.001 | 0.113 | 0.000 | 0.453 |
-| — spill write, summed over threads | 0.001 | 0.024 | 0.000 | 0.145 |
-| — classify | 0.003 | 0.003 | 0.002 | 0.002 |
-| materialize and cell spill (left re-read) | 0.016 (262) | 0.091 (1247) | 0.005 (149) | 0.476 (5723) |
-| — spool decode (reader.next) | 0.013 | 0.041 | 0.001 | 0.264 |
-| — spill route (take + cast), summed over threads | 0.001 | 0.098 | 0.000 | 0.350 |
-| — spill write, summed over threads | 0.001 | 0.022 | 0.000 | 0.150 |
-| materialize added (right candidates) | 0.000 (262) | 0.000 (1247) | 0.000 (149) | 0.000 (5663) |
-| cell: render sort keys | 0.000 (262) | 0.002 (1252) | 0.000 (149) | 0.002 (5669) |
-| cell: partition read-back and render | 0.008 (262) | 0.077 (1255) | 0.004 (149) | 0.230 (5669) |
-| — cell: partition read-back | 0.001 | 0.023 | 0.001 | 0.180 |
-| — cell: changed mask, summed over threads | 0.003 | 0.278 | 0.000 | 0.332 |
-| — cell: compare and render | 0.007 | 0.054 | 0.003 | 0.050 |
-| cell: sort and interleave | 0.001 (262) | 0.040 (1286) | 0.001 (149) | 0.037 (5834) |
-| passes sum | 0.070 | 0.398 | 0.027 | 1.415 |
-| net wall | 0.072 | 0.417 | 0.029 | 1.469 |
-| residual | 0.003 (3.7%) | 0.019 (4.5%) | 0.002 (5.7%) | 0.054 (3.7%) |
-| total wall (uninstrumented run) | 0.073 | 0.473 | 0.031 | 1.509 |
-| spool write | — | — | 0.004 | 0.597 |
+| set-up | 0.000 (261) | 0.000 (1149) | 0.000 (138) | 0.000 (5976) |
+| hash and classify | 0.044 (274) | 0.186 (1206) | 0.018 (147) | 0.657 (5984) |
+| — spool decode (reader.next) | 0.027 | 0.090 | 0.002 | 0.377 |
+| — index left keys | 0.002 | 0.002 | 0.002 | 0.002 |
+| — spill route (take + cast), summed over threads | 0.001 | 0.107 | 0.000 | 0.445 |
+| — spill write, summed over threads | 0.001 | 0.021 | 0.000 | 0.151 |
+| — classify | 0.002 | 0.003 | 0.002 | 0.003 |
+| materialize and cell spill (left re-read) | 0.016 (274) | 0.091 (1231) | 0.005 (148) | 0.479 (6051) |
+| — spool decode (reader.next) | 0.012 | 0.042 | 0.001 | 0.264 |
+| — spill route (take + cast), summed over threads | 0.001 | 0.097 | 0.000 | 0.359 |
+| — spill write, summed over threads | 0.001 | 0.021 | 0.000 | 0.151 |
+| materialize added (right candidates) | 0.000 (274) | 0.000 (1231) | 0.000 (148) | 0.000 (5982) |
+| cell: render sort keys | 0.000 (274) | 0.002 (1237) | 0.000 (148) | 0.002 (5982) |
+| cell: partition read-back and render | 0.008 (275) | 0.080 (1242) | 0.004 (148) | 0.233 (5983) |
+| — cell: partition read-back | 0.001 | 0.023 | 0.001 | 0.182 |
+| — cell: changed mask, summed over threads | 0.003 | 0.274 | 0.000 | 0.333 |
+| — cell: compare and render | 0.007 | 0.057 | 0.003 | 0.050 |
+| cell: sort and interleave | 0.001 (275) | 0.041 (1301) | 0.001 (148) | 0.038 (6151) |
+| passes sum | 0.069 | 0.398 | 0.028 | 1.418 |
+| net wall | 0.072 | 0.415 | 0.030 | 1.463 |
+| residual | 0.002 (3.1%) | 0.019 (4.6%) | 0.002 (5.4%) | 0.047 (3.3%) |
+| total wall (uninstrumented run) | 0.072 | 0.431 | 0.030 | 1.491 |
+| spool write | — | — | 0.002 | 0.295 |
+
+Measured on `deepdiff-rs` 0.19.0, 2026-12-26, 18 threads.
 
 ## Memory
 

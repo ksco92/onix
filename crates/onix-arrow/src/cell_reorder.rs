@@ -13,8 +13,6 @@ use crate::row_diff::{cmp_key_rows, decoded, join_results, read_error};
 pub(crate) const PARALLEL_SORT_MIN_LEN: usize = 8_192;
 pub(crate) const PARALLEL_INTERLEAVE_MIN_ROWS: usize = 4_096;
 
-/// Returns the bounded worker count for a parallelizable loop of `rows` items,
-/// falling back to `1` below `min_rows` or when `threads <= 1`.
 pub(crate) fn worker_count(
     rows: usize,
     min_rows: usize,
@@ -28,8 +26,6 @@ pub(crate) fn worker_count(
     }
 }
 
-/// One worker's emitted changed cells in columnar form, with each cell's global
-/// left-row index and left-schema column rank.
 pub(crate) struct WorkerCells {
     pub(crate) gidx: Vec<u32>,
     pub(crate) crank: Vec<u32>,
@@ -39,8 +35,6 @@ pub(crate) struct WorkerCells {
     pub(crate) change: ArrayRef,
 }
 
-/// Per-worker builders for the four non-key output columns (`column`,
-/// `old_value`, `new_value`, `change`).
 pub(crate) struct CellColumnBuilders {
     column: StringBuilder,
     old_value: StringBuilder,
@@ -84,8 +78,6 @@ impl CellColumnBuilders {
     }
 }
 
-/// The four non-key output columns, one array per non-empty worker chunk,
-/// interleaved into the sorted output in [`reorder_output`].
 pub(crate) struct CellColumns {
     column: Vec<ArrayRef>,
     old_value: Vec<ArrayRef>,
@@ -112,7 +104,6 @@ impl CellColumns {
     }
 }
 
-/// The output columns and chunk index metadata the final reorder needs.
 pub(crate) struct Reorder {
     pub(crate) key_renders: Vec<ArrayRef>,
     pub(crate) chunks: Vec<(Vec<u32>, Vec<u32>)>,
@@ -145,8 +136,12 @@ fn merge_sorted<T: Copy>(
     }
 }
 
-/// Sorts `slice` in parallel when `slice.len() >= PARALLEL_SORT_MIN_LEN` and
-/// `threads > 1`, splitting into sorted runs and merging them pairwise.
+struct MergePair<'a, T> {
+    left: &'a [T],
+    right: &'a [T],
+    out: &'a mut [T],
+}
+
 fn parallel_sort_by<T: Send + Sync + Copy>(
     slice: &mut [T],
     threads: usize,
@@ -180,7 +175,11 @@ fn parallel_sort_by<T: Send + Sync + Copy>(
         for triple in bounds.windows(3).step_by(2) {
             let (a, mid, b) = (triple[0], triple[1], triple[2]);
             let (out, tail) = dst_rest.split_at_mut(b - a);
-            pairs.push((&src_ref[a..mid], &src_ref[mid..b], out));
+            pairs.push(MergePair {
+                left: &src_ref[a..mid],
+                right: &src_ref[mid..b],
+                out,
+            });
             dst_rest = tail;
             next_bounds.push(b);
             run += 2;
@@ -190,8 +189,8 @@ fn parallel_sort_by<T: Send + Sync + Copy>(
             next_bounds.push(n);
         }
         std::thread::scope(|scope| {
-            for (left, right, out) in pairs {
-                scope.spawn(move || merge_sorted(left, right, out, cmp));
+            for pair in pairs {
+                scope.spawn(move || merge_sorted(pair.left, pair.right, pair.out, cmp));
             }
         });
         bounds = next_bounds;
@@ -203,8 +202,6 @@ fn parallel_sort_by<T: Send + Sync + Copy>(
     }
 }
 
-/// Key-group rank of every changed row: rows with identical rendered keys share
-/// a group so tie-breaking falls through to `(column_rank, left_row)`.
 struct RowRanks {
     groups: Vec<u32>,
     num_groups: usize,
@@ -241,9 +238,14 @@ fn compute_row_ranks(key_renders: &[ArrayRef], num_rows: usize, threads: usize) 
     }
 }
 
-/// Counting-scatters every emitted cell into rendered-key group order; when two
-/// distinct changed keys render identically (`ranks.has_ties`), orders each
-/// multi-cell group by `(column_rank, left_row)` to match `diff_cells`.
+struct TieEntry {
+    crank: u32,
+    gidx: u32,
+    source: (usize, usize),
+}
+
+/// Counting-scatters cells into rendered-key group order, breaking rendered-key
+/// ties by `(column_rank, left_row)` to match `diff_cells`.
 fn scatter_cells(
     chunks: Vec<(Vec<u32>, Vec<u32>)>,
     ranks: &RowRanks,
@@ -261,20 +263,7 @@ fn scatter_cells(
     let mut cursor = offsets[..ranks.num_groups].to_vec();
     let mut sources = vec![(0usize, 0usize); total];
     let mut key_take = vec![0u32; total];
-    if !ranks.has_ties {
-        for (chunk_idx, (chunk_gidx, _)) in chunks.into_iter().enumerate() {
-            for (local_row, g) in chunk_gidx.into_iter().enumerate() {
-                let r = ranks.groups[g as usize] as usize;
-                let pos = cursor[r];
-                cursor[r] = pos + 1;
-                sources[pos] = (chunk_idx, local_row);
-                key_take[pos] = g;
-            }
-        }
-        return (sources, UInt32Array::from(key_take));
-    }
-
-    let mut cranks = vec![0u32; total];
+    let mut cranks = ranks.has_ties.then(|| vec![0u32; total]);
     for (chunk_idx, (chunk_gidx, chunk_crank)) in chunks.into_iter().enumerate() {
         for (local_row, (g, c)) in chunk_gidx.into_iter().zip(chunk_crank).enumerate() {
             let r = ranks.groups[g as usize] as usize;
@@ -282,22 +271,31 @@ fn scatter_cells(
             cursor[r] = pos + 1;
             sources[pos] = (chunk_idx, local_row);
             key_take[pos] = g;
-            cranks[pos] = c;
+            if let Some(cranks) = cranks.as_deref_mut() {
+                cranks[pos] = c;
+            }
         }
     }
     drop(cursor);
-    let mut scratch: Vec<(u32, u32, (usize, usize))> = Vec::new();
+    let Some(cranks) = cranks else {
+        return (sources, UInt32Array::from(key_take));
+    };
+    let mut scratch: Vec<TieEntry> = Vec::new();
     for bounds in offsets.windows(2) {
         let (lo, hi) = (bounds[0], bounds[1]);
         if hi - lo <= 1 {
             continue;
         }
         scratch.clear();
-        scratch.extend((lo..hi).map(|i| (cranks[i], key_take[i], sources[i])));
-        scratch.sort_unstable_by_key(|&(c, g, _)| (c, g));
-        for (dst, &(_, g, src)) in (lo..hi).zip(&scratch) {
-            key_take[dst] = g;
-            sources[dst] = src;
+        scratch.extend((lo..hi).map(|i| TieEntry {
+            crank: cranks[i],
+            gidx: key_take[i],
+            source: sources[i],
+        }));
+        scratch.sort_unstable_by_key(|entry| (entry.crank, entry.gidx));
+        for (dst, entry) in (lo..hi).zip(&scratch) {
+            key_take[dst] = entry.gidx;
+            sources[dst] = entry.source;
         }
     }
     (sources, UInt32Array::from(key_take))
@@ -327,10 +325,8 @@ fn run_output_job(
     }
 }
 
-/// Builds every output column (`key_output_types` via `take`, four cell columns
-/// via `interleave`), running independent columns concurrently across up to
-/// `min(threads, columns)` workers. Each cell column moves its per-worker chunk
-/// arrays into its job and drops them as soon as `interleave` finishes, keeping
+/// Builds key and cell output columns in parallel. Each cell job owns its
+/// per-worker chunk arrays and drops them once `interleave` finishes, keeping
 /// concurrent peak memory within `2x` the rendered cell output.
 fn build_output_columns(
     left_keys: &RecordBatch,
@@ -379,8 +375,7 @@ fn build_output_columns(
 }
 
 /// Orders emitted cells into `diff_cells`'s total order and builds the output
-/// batch: typed key columns `take`n from `left_keys`, then the four cell
-/// columns `interleave`d from their per-worker arrays.
+/// batch from `left_keys` and the per-worker cell arrays.
 pub(crate) fn reorder_output(
     r: Reorder,
     key_output_types: &[DataType],
