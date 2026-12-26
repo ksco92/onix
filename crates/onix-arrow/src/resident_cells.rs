@@ -1125,4 +1125,52 @@ mod tests {
         crate::row_diff::set_min_parallel_rows_override(None);
         assert_eq!(res.cells_changed(), seq.cells_changed());
     }
+
+    #[test]
+    fn resident_asymmetric_single_vs_multi_batch_matches_sequential() {
+        let sch = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let one = RecordBatch::try_new(
+            sch.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )
+        .unwrap();
+        let part_a = RecordBatch::try_new(
+            sch.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let part_b = RecordBatch::try_new(
+            sch.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 3])),
+                Arc::new(Int64Array::from(vec![20, 99])),
+            ],
+        )
+        .unwrap();
+        let single = MemoryInput::new(sch.clone(), vec![one]);
+        let split = MemoryInput::new(sch, vec![part_a, part_b]);
+        let opts_seq = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let opts_par = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        crate::row_diff::set_min_parallel_rows_override(Some(0));
+        for (l, r) in [(&single, &split), (&split, &single)] {
+            let seq = diff_tables(l, r, &opts_seq).unwrap();
+            let res = diff_tables(l, r, &opts_par).unwrap();
+            assert_eq!(res.cells_changed(), seq.cells_changed());
+            assert_eq!(res.summary().cells_changed, 1);
+        }
+        crate::row_diff::set_min_parallel_rows_override(None);
+    }
 }

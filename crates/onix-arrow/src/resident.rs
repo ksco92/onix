@@ -822,4 +822,72 @@ mod tests {
         let index = ResidentKeyIndex::build(parts).unwrap();
         assert_eq!(index.bits, vec![0, 6]);
     }
+
+    #[test]
+    fn resident_falls_back_on_one_sided_dict_and_mismatched_schema() {
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let dict_sch = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", dict_dt.clone(), false),
+        ]));
+        let plain_sch = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", DataType::Utf8, false),
+        ]));
+        let make_dict = |vals: &[&str]| {
+            let s: ArrayRef = Arc::new(StringArray::from(vals.to_vec()));
+            let d = arrow_cast::cast(&s, &dict_dt).unwrap();
+            let ids: ArrayRef = Arc::new(Int64Array::from(
+                (0..i64::try_from(vals.len()).unwrap()).collect::<Vec<_>>(),
+            ));
+            MemoryInput::new(
+                dict_sch.clone(),
+                vec![RecordBatch::try_new(dict_sch.clone(), vec![ids, d]).unwrap()],
+            )
+        };
+        let make_plain = |vals: &[&str]| {
+            let s: ArrayRef = Arc::new(StringArray::from(vals.to_vec()));
+            let ids: ArrayRef = Arc::new(Int64Array::from(
+                (0..i64::try_from(vals.len()).unwrap()).collect::<Vec<_>>(),
+            ));
+            MemoryInput::new(
+                plain_sch.clone(),
+                vec![RecordBatch::try_new(plain_sch.clone(), vec![ids, s]).unwrap()],
+            )
+        };
+        let opts_par = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        crate::row_diff::set_min_parallel_rows_override(Some(0));
+        let res_before = cell_resident_passes();
+        for (l, r) in [
+            (make_dict(&["a", "b"]), make_plain(&["a", "c"])),
+            (make_plain(&["a", "b"]), make_dict(&["a", "c"])),
+        ] {
+            let diff = diff_tables(&l, &r, &opts_par).unwrap();
+            assert_eq!(cell_resident_passes(), res_before);
+            assert_eq!(diff.summary().cells_changed, 1);
+        }
+        let bad = MemoryInput::new(
+            plain_sch.clone(),
+            vec![
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Int64, false),
+                        Field::new("d", DataType::Int64, false),
+                    ])),
+                    vec![
+                        Arc::new(Int64Array::from(vec![0])),
+                        Arc::new(Int64Array::from(vec![1])),
+                    ],
+                )
+                .unwrap(),
+            ],
+        );
+        for (l, r) in [(&make_plain(&["a"]), &bad), (&bad, &make_plain(&["a"]))] {
+            let _ = diff_tables(l, r, &opts_par);
+            assert_eq!(cell_resident_passes(), res_before);
+        }
+        crate::row_diff::set_min_parallel_rows_override(None);
+    }
 }
