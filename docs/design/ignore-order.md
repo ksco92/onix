@@ -33,11 +33,10 @@ between two values, never an equality check.
 
 ## Distance memo
 
-Candidate-pair distances and leaf counts are cached by hash-consed
-structural id (`DistId`, fresh ids for `NaN` so `NaN != NaN`), list
-keys hash-cons into `ItemKeyId`s, and a scoped `node_cache` caches
-per-node height, lengths, and ids while roots stay pinned (see
-`IgnoreOrderMemo` and `fxhash.rs`).
+Candidate-pair distances and leaf counts cache by `DistId` (fresh ids
+for `NaN`/uninstanced `Failed`); list keys hash-cons to `ItemKeyId`,
+and a scoped `node_cache` caches per-node height, lengths, and ids
+while roots stay pinned (see `IgnoreOrderMemo` and `fxhash.rs`).
 
 A failed trial raises and caches nothing. The key is content only, so
 a hit also answers a deeper occurrence of the pair whose own trial
@@ -59,9 +58,8 @@ Two further tables share the memo's lifetime and key the same way
   by its equality id, keeping a naive/aware difference visible;
   comparison and rendering use the content id.
 
-The set-member and tuple tables are `BTreeMap`s with no `Hash` derive,
-as they are reached on the default (`ignore_order=false`) path; see
-the `IgnoreOrderMemo` struct doc and `fxhash.rs`'s table list.
+The set-member and tuple tables are `BTreeMap`s with no `Hash` derive
+(reached on `ignore_order=false`; see `IgnoreOrderMemo`, `fxhash.rs`).
 
 ## Walk
 
@@ -73,16 +71,14 @@ its own index.
 ## Bounds
 
 Pairing is `O(N²)` per list level with no `max_passes`/`max_diffs`
-cutoff. Without deferred or cycle tokens, hash-consing, `node_cache`,
-and `count_ignore_order_array_diff_leaves` run depth-`D` chains and
-constant-width combs in `O(D)` time and memory; when
-`may_resolve_tokens()` is true, trials fall back to `array_diff`
-(`O(D²)` time).
+cutoff. Without opaque or cycle tokens, hashing, pairing, and
+`count_ignore_order_array_diff_leaves` are `O(D)` in depth (`O(D²)`
+report size/time if differing entries appear at every level). When
+`may_resolve_tokens()` is true, `array_diff` trials run `O(D²)` on
+bounded-diff shapes and up to `O(D³)` with differing entries per level.
 
 ## Depth safety
 
-Item hashing and the distance fallback recurse natively behind an
-iterative depth check (`check_value_depth_cached`), and `dist_id`
-walks iteratively so `DistId` interning is stack-safe at any depth.
-Nested-array trials share the pair's depth budget (see
-`rough_distance`).
+Item hashing and the distance fallback recurse natively behind
+`check_value_depth_cached`; `dist_id` walks iteratively so `DistId`
+interning is stack-safe at any depth (see `rough_distance`).

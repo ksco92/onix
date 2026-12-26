@@ -4,11 +4,10 @@
 use crate::value::{Number, Object, ObjectKey, ObjectKind, Value, same_class};
 
 use crate::datetime::DateTime;
-use crate::diff::DiffOptions;
 use crate::error::Error;
 use crate::path::{entry_path_segment, object_key_path_segment};
 
-use super::IgnoreOrderMemo;
+use super::{DiffCtx, IgnoreOrderMemo};
 
 /// A total-ordering wrapper for [`rough_distance`]'s non-negative finite distances, so they key a
 /// [`BTreeMap`](std::collections::BTreeMap) and group candidates by exact float equality.
@@ -147,20 +146,8 @@ pub(crate) fn numeric_distance(n1: f64, n2: f64, cutoff: f64) -> f64 {
 /// Recurses natively; callers first run `check_value_depth_cached`
 /// (`docs/design/ignore-order.md`'s "Depth safety").
 pub(crate) fn rough_length(value: &Value, memo: &IgnoreOrderMemo) -> usize {
-    match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::Str(_)
-        | Value::DateTime(_)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::TimeDelta(_) => return 1,
-        Value::Array(_)
-        | Value::Tuple(_)
-        | Value::Set(_)
-        | Value::FrozenSet(_)
-        | Value::Object(_) => {}
+    if !value.children().is_container() {
+        return 1;
     }
     if let Some(length) = memo.cached_rough_length(value) {
         return length;
@@ -214,20 +201,11 @@ pub(crate) fn item_length_cached(value: &Value, memo: &IgnoreOrderMemo) -> usize
 }
 
 fn item_length_with(value: &Value, memo: Option<&IgnoreOrderMemo>) -> usize {
-    match value {
-        Value::Null => return 0,
-        Value::Bool(_)
-        | Value::Number(_)
-        | Value::Str(_)
-        | Value::DateTime(_)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::TimeDelta(_) => return 1,
-        Value::Array(_)
-        | Value::Tuple(_)
-        | Value::Set(_)
-        | Value::FrozenSet(_)
-        | Value::Object(_) => {}
+    if matches!(value, Value::Null) {
+        return 0;
+    }
+    if !value.children().is_container() {
+        return 1;
     }
     if let Some(length) = memo.and_then(|memo| memo.cached_item_length(value)) {
         return length;
@@ -282,29 +260,30 @@ pub(crate) fn is_length_excluded_key(key: &str) -> bool {
 
 /// A `Report`-free mirror of the recursive diff dispatch, counting what
 /// [`Report::distance_leaf_length`](crate::report::Report::distance_leaf_length) would sum from the
-/// real diff. Arrays alone delegate to a trial [`crate::diff::array_diff`]. `depth` is the depth
-/// the pair's real diff runs at; an error is that diff's, its path relative to the pair.
-pub(crate) fn count_diff_leaves(
+/// real diff. Arrays delegate through [`count_array_diff_leaves`]. `depth` is the depth the pair's
+/// real diff runs at; an error is that diff's, its path relative to the pair.
+pub(super) fn count_diff_leaves(
     a: &Value,
     b: &Value,
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<usize, Box<Error>> {
     if IgnoreOrderMemo::skips(a, b) {
         return Ok(0);
     }
-    let resolved_a = memo.resolve(a, b, true);
-    let resolved_b = memo.resolve(b, resolved_a.as_deref().unwrap_or(a), true);
+    let resolved_a = ctx.memo.resolve(a, b, true);
+    let resolved_b = ctx
+        .memo
+        .resolve(b, resolved_a.as_deref().unwrap_or(a), true);
     if resolved_a.is_some() || resolved_b.is_some() {
         let a = resolved_a.as_deref().unwrap_or(a);
         let b = resolved_b.as_deref().unwrap_or(b);
-        return count_diff_leaves(a, b, depth, opts, memo);
+        return count_diff_leaves(a, b, depth, ctx);
     }
     let count = match (a, b) {
         // `diff_at`'s class rule: two classes are one type change, whatever
         // the variant, so no arm below compares across classes.
-        _ if !same_class(a, b) => type_change_leaf_length_with(a, b, Some(memo)),
+        _ if !same_class(a, b) => type_change_leaf_length_with(a, b, Some(ctx.memo)),
         (Value::Null, Value::Null) => 0,
         (Value::Bool(x), Value::Bool(y)) => usize::from(x != y),
         (Value::Str(x), Value::Str(y)) => usize::from(x != y),
@@ -322,19 +301,19 @@ pub(crate) fn count_diff_leaves(
             if x.is_f64() == y.is_f64() {
                 usize::from(!crate::diff::numbers_equal(x, y))
             } else {
-                type_change_leaf_length_with(a, b, Some(memo))
+                type_change_leaf_length_with(a, b, Some(ctx.memo))
             }
         }
         (Value::Array(x), Value::Array(y)) | (Value::Tuple(x), Value::Tuple(y)) => {
-            return count_array_diff_leaves(x, y, depth, opts, memo);
+            return count_array_diff_leaves(x, y, depth, ctx);
         }
         (Value::Set(x), Value::Set(y)) | (Value::FrozenSet(x), Value::FrozenSet(y)) => {
-            count_set_diff_leaves(x, y, memo)
+            count_set_diff_leaves(x, y, ctx.memo)
         }
         (Value::Object(x), Value::Object(y)) => {
-            return count_object_diff_leaves(x, y, depth, opts, memo);
+            return count_object_diff_leaves(x, y, depth, ctx);
         }
-        _ => type_change_leaf_length_with(a, b, Some(memo)),
+        _ => type_change_leaf_length_with(a, b, Some(ctx.memo)),
     };
     Ok(count)
 }
@@ -741,39 +720,38 @@ pub(crate) fn is_below_threshold_to_diff_deeper(a: &Object, b: &Object) -> bool 
 /// [`count_diff_leaves`]'s dict case: [`item_length`] for an added or removed key, a recursion for
 /// a shared one, or [`item_length_of_map_with`] of `b` when [`is_below_threshold_to_diff_deeper`]
 /// collapses the pair.
-pub(crate) fn count_object_diff_leaves(
+pub(super) fn count_object_diff_leaves(
     a: &Object,
     b: &Object,
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<usize, Box<Error>> {
     if is_below_threshold_to_diff_deeper(a, b) {
         return Ok(if b.is_custom_object() {
             b.lengths().dict_len
         } else {
-            item_length_of_map_with(b, Some(memo))
+            item_length_of_map_with(b, Some(ctx.memo))
         });
     }
 
     // Dispatched to a separate function, kept off this frame for the
     // reason `crate::diff::object::object_diff`'s own dispatch documents.
     if a.has_non_str_keys() || b.has_non_str_keys() {
-        return count_object_diff_leaves_mixed(a, b, depth, opts, memo);
+        return count_object_diff_leaves_mixed(a, b, depth, ctx);
     }
 
     let mut total = 0;
 
     for (key, old_value) in a {
         total += match b.get(key) {
-            None => item_length_cached(old_value, memo),
-            Some(new_value) => count_diff_leaves(old_value, new_value, depth + 1, opts, memo)
+            None => item_length_cached(old_value, ctx.memo),
+            Some(new_value) => count_diff_leaves(old_value, new_value, depth + 1, ctx)
                 .map_err(|error| error.under(&[entry_path_segment(a.kind(), key)]))?,
         };
     }
     for (key, new_value) in b {
         if !a.contains_key(key) {
-            total += item_length_cached(new_value, memo);
+            total += item_length_cached(new_value, ctx.memo);
         }
     }
 
@@ -786,21 +764,20 @@ fn count_object_diff_leaves_mixed(
     a: &Object,
     b: &Object,
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<usize, Box<Error>> {
     let matched = match_dict_keys(a, b);
     let mut total = 0;
 
     for (key, old_value, new_value) in &matched.shared {
-        total += count_diff_leaves(old_value, new_value, depth + 1, opts, memo)
+        total += count_diff_leaves(old_value, new_value, depth + 1, ctx)
             .map_err(|error| error.under(&[object_key_path_segment(key)]))?;
     }
     for (_, old_value) in &matched.only_a {
-        total += item_length_cached(old_value, memo);
+        total += item_length_cached(old_value, ctx.memo);
     }
     for (_, new_value) in &matched.only_b {
-        total += item_length_cached(new_value, memo);
+        total += item_length_cached(new_value, ctx.memo);
     }
 
     Ok(total)
@@ -827,17 +804,16 @@ fn count_set_diff_leaves(a: &[Value], b: &[Value], memo: &IgnoreOrderMemo) -> us
     reason = "`stack_frame_cost`'s release `pairing` shape costs 2,730 bytes/level with this \
               as its own frame (plain `#[inline]` the same) and 2,455 inlined"
 )]
-pub(crate) fn count_array_diff_leaves(
+pub(super) fn count_array_diff_leaves(
     a: &[Value],
     b: &[Value],
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<usize, Box<Error>> {
-    if opts.ignore_order && !memo.may_resolve_tokens() {
-        return super::count_ignore_order_array_diff_leaves(a, b, depth, opts, memo);
+    if ctx.opts.ignore_order && !ctx.memo.may_resolve_tokens() {
+        return super::count_ignore_order_array_diff_leaves(a, b, depth, ctx);
     }
-    match crate::diff::array_diff(&mut Vec::new(), a, b, depth, opts, memo) {
+    match crate::diff::array_diff(&mut Vec::new(), a, b, depth, ctx.opts, ctx.memo) {
         Ok(mut sub_report) => {
             // Runs before `diff_length` is measured; a no-op on the positional path.
             sub_report.merge_mutual_add_removes();
@@ -854,23 +830,22 @@ pub(crate) fn count_array_diff_leaves(
 /// `depth` is the depth of the list doing the pairing, which is also the depth a paired item's own
 /// diff runs at, so the trial runs under that diff's `max_depth` budget
 /// (`docs/design/depth-budget.md`).
-pub(crate) fn rough_distance(
+pub(super) fn rough_distance(
     removed: &Value,
     added: &Value,
     cutoff: f64,
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<(f64, Option<usize>), Box<Error>> {
     if let Some(distance) = family_distance(removed, added, cutoff) {
         return Ok((distance, None));
     }
 
-    let diff_length = count_diff_leaves(removed, added, depth, opts, memo)?;
+    let diff_length = count_diff_leaves(removed, added, depth, ctx)?;
     if diff_length == 0 {
         return Ok((0.0, Some(0)));
     }
-    let rough_len = rough_length(removed, memo) + rough_length(added, memo);
+    let rough_len = rough_length(removed, ctx.memo) + rough_length(added, ctx.memo);
     #[allow(
         clippy::cast_precision_loss,
         reason = "diff_length/rough_len are small structural node counts, \

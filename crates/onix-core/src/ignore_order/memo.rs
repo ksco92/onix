@@ -13,10 +13,11 @@ use std::rc::Rc;
 use crate::diff::{Resolution, Resolver};
 use crate::value::Value;
 
+use super::dist_id::{DistId, DistNode};
 use super::fxhash::HashMap;
 use super::hash::{
-    DistId, DistNode, ItemKey, ItemKeyId, ItemKeyNode, MemberContent, MemberHashKey, NodeId,
-    PyHashKey, RepId, TupleId,
+    ItemKey, ItemKeyId, ItemKeyNode, MemberContent, MemberHashKey, NodeId, PyHashKey, RepId,
+    TupleId,
 };
 
 /// A `(removed, added)` container-pair cache key; see [`DistId`].
@@ -101,7 +102,8 @@ pub(crate) struct IgnoreOrderMemo<'r> {
     item_key_nodes: RefCell<Vec<ItemKeyNode>>,
     /// Interns each 1-level structural `DistNode` to its [`DistId`] (`ignore_order=true` only).
     dist_intern: RefCell<HashMap<DistNode, DistId>>,
-    /// Next unique [`DistId`], shared by interned nodes and non-internable leaves (`NaN`).
+    /// Next unique [`DistId`], shared by interned nodes, `NaN` leaves, and
+    /// uninstanced `Failed` objects.
     next_dist_id: Cell<usize>,
     /// Pinned-node side cache, active only while `with_pinned_nodes` holds a guard.
     node_cache: RefCell<Option<HashMap<NodePtr, NodeEntry>>>,
@@ -118,7 +120,7 @@ pub(crate) struct IgnoreOrderMemo<'r> {
     /// what it returned for each token identity it was called with.
     resolver: RefCell<Option<&'r mut Resolver<'r>>>,
     resolutions: RefCell<BTreeMap<Box<str>, Option<Resolution<'r>>>>,
-    /// True once the depth pre-pass sees a deferred or cycle token.
+    /// True once the depth pre-pass sees an opaque or cycle token.
     token_seen: Cell<bool>,
     enabled: bool,
     /// Count of [`Self::put`] calls, not just distinct entries: the
@@ -188,7 +190,7 @@ impl<'r> IgnoreOrderMemo<'r> {
         f()
     }
 
-    /// Records that the depth pre-pass encountered a deferred or cycle token.
+    /// Records that the depth pre-pass encountered an opaque or cycle token.
     pub(crate) fn mark_token_seen(&self) {
         self.token_seen.set(true);
     }

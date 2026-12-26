@@ -1,4 +1,4 @@
-use super::IgnoreOrderMemo;
+use super::{DiffCtx, IgnoreOrderMemo};
 use crate::diff::DiffOptions;
 use crate::test_support::{
     carr, ccustom, ccustom_entries, cdate, cdt, cdt_at, cfrozen, cobj, cset, ctime, ctimedelta,
@@ -32,7 +32,8 @@ fn count_diff_leaves(
     depth: usize,
     opts: &DiffOptions,
 ) -> usize {
-    super::distance::count_diff_leaves(&cv(a), &cv(b), depth, opts, &super::IgnoreOrderMemo::new())
+    let memo = IgnoreOrderMemo::new();
+    super::distance::count_diff_leaves(&cv(a), &cv(b), depth, DiffCtx { opts, memo: &memo })
         .unwrap()
 }
 fn count_object_diff_leaves(
@@ -41,12 +42,12 @@ fn count_object_diff_leaves(
     depth: usize,
     opts: &DiffOptions,
 ) -> usize {
+    let memo = IgnoreOrderMemo::new();
     super::distance::count_object_diff_leaves(
         &cobj(a),
         &cobj(b),
         depth,
-        opts,
-        &super::IgnoreOrderMemo::new(),
+        DiffCtx { opts, memo: &memo },
     )
     .unwrap()
 }
@@ -56,12 +57,12 @@ fn count_array_diff_leaves(
     depth: usize,
     opts: &DiffOptions,
 ) -> usize {
+    let memo = IgnoreOrderMemo::new();
     super::distance::count_array_diff_leaves(
         &cvec(a),
         &cvec(b),
         depth,
-        opts,
-        &super::IgnoreOrderMemo::new(),
+        DiffCtx { opts, memo: &memo },
     )
     .unwrap()
 }
@@ -882,15 +883,19 @@ fn count_object_diff_leaves_shared_key_recursion_depth_boundary_is_exact() {
     let a = json!({"x": [{"a": {"b": 1}}]}).as_object().unwrap().clone();
     let b = json!({"x": [{"a": {"b": 9}}]}).as_object().unwrap().clone();
     let count = |max_depth| {
+        let opts = DiffOptions {
+            max_depth,
+            ignore_order: false,
+        };
+        let memo = IgnoreOrderMemo::new();
         super::distance::count_object_diff_leaves(
             &cobj(&a),
             &cobj(&b),
             0,
-            &DiffOptions {
-                max_depth,
-                ignore_order: false,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
             },
-            &IgnoreOrderMemo::new(),
         )
     };
     assert_eq!(
@@ -968,13 +973,17 @@ fn count_object_diff_leaves_mixed_sums_shared_added_and_removed_non_str_keys() {
         ),
     ]);
 
+    let opts = DiffOptions::default();
+    let memo = IgnoreOrderMemo::new();
     assert_eq!(
         super::distance::count_object_diff_leaves(
             &a,
             &b,
             0,
-            &DiffOptions::default(),
-            &super::IgnoreOrderMemo::new(),
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
         )
         .unwrap(),
         2 + 3 + 4
@@ -991,7 +1000,16 @@ fn count_object_diff_leaves_mixed_shared_key_recursion_depth_boundary_is_exact()
             max_depth,
             ignore_order: false,
         };
-        super::distance::count_object_diff_leaves(&a, &b, 0, &opts, &IgnoreOrderMemo::new())
+        let memo = IgnoreOrderMemo::new();
+        super::distance::count_object_diff_leaves(
+            &a,
+            &b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
     };
     assert_eq!(
         (count(3), count(4)),
@@ -1014,8 +1032,17 @@ fn count_object_diff_leaves_walks_a_one_sided_non_str_key_pair_with_the_mixed_pa
         max_depth: 3,
         ignore_order: false,
     };
+    let memo = IgnoreOrderMemo::new();
     assert_eq!(
-        super::distance::count_object_diff_leaves(&a, &b, 0, &opts, &IgnoreOrderMemo::new()),
+        super::distance::count_object_diff_leaves(
+            &a,
+            &b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        ),
         Err(Box::new(max_depth_exceeded("root['x'][0]['a']['b']", 3)))
     );
 }
@@ -1225,13 +1252,16 @@ fn rough_distance_structural_formula_is_diff_length_over_summed_rough_lengths() 
     // distance = 1 / (3 + 4) = 1/7.
     let removed = json!([1, 2]);
     let added = json!([1, 2, 3]);
+    let memo = IgnoreOrderMemo::new();
     let (d, _) = super::distance::rough_distance(
         &cv(&removed),
         &cv(&added),
         CUTOFF_DISTANCE_FOR_PAIRS,
         0,
-        &opts,
-        &super::IgnoreOrderMemo::new(),
+        DiffCtx {
+            opts: &opts,
+            memo: &memo,
+        },
     )
     .unwrap();
     assert!((d - 1.0 / 7.0).abs() < 1e-12, "expected 1/7, got {d}");
@@ -1242,16 +1272,20 @@ fn rough_distance_depth_boundary_is_exact() {
     // The trial runs at the pairing list's own depth, 0, and reaches the
     // leaf at depth 3: array item, "a", "b".
     let distance = |max_depth| {
+        let opts = DiffOptions {
+            max_depth,
+            ignore_order: false,
+        };
+        let memo = IgnoreOrderMemo::new();
         super::distance::rough_distance(
             &cv(&json!([{"a": {"b": 1}}])),
             &cv(&json!([{"a": {"b": 9}}])),
             CUTOFF_DISTANCE_FOR_PAIRS,
             0,
-            &DiffOptions {
-                max_depth,
-                ignore_order: false,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
             },
-            &IgnoreOrderMemo::new(),
         )
         .map(|(d, _)| d)
     };
@@ -1284,13 +1318,17 @@ fn ignore_order_opts(max_depth: usize) -> DiffOptions {
 fn rough_distance_of_a_pair_whose_trial_compares_an_unnormalizable_datetime_is_its_error() {
     let (extreme, near) = unnormalizable_and_near();
     let record = |datetime| cdict_holding(carr(vec![datetime, cv(&json!("x")), cv(&json!("y"))]));
+    let opts = ignore_order_opts(crate::diff::DEFAULT_MAX_DEPTH);
+    let memo = IgnoreOrderMemo::new();
     let distance = super::distance::rough_distance(
         &record(extreme),
         &record(near),
         CUTOFF_DISTANCE_FOR_PAIRS,
         0,
-        &ignore_order_opts(crate::diff::DEFAULT_MAX_DEPTH),
-        &IgnoreOrderMemo::new(),
+        DiffCtx {
+            opts: &opts,
+            memo: &memo,
+        },
     )
     .map(|(d, _)| d);
     assert_eq!(
@@ -1347,8 +1385,17 @@ fn csub_datetime(value: &CValue) -> CValue {
 
 fn mirror_and_report(a: &CValue, b: &CValue) -> [Result<usize, Box<crate::error::Error>>; 2] {
     let opts = ignore_order_opts(crate::diff::DEFAULT_MAX_DEPTH);
+    let memo = IgnoreOrderMemo::new();
     [
-        super::distance::count_diff_leaves(a, b, 0, &opts, &IgnoreOrderMemo::new()),
+        super::distance::count_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        ),
         crate::diff::diff_with_options(a, b, &opts)
             .map(|report| report.distance_leaf_length())
             .map_err(Box::new),
@@ -1607,13 +1654,17 @@ fn rough_distance_datetime_pair_measures_seconds_not_microseconds() {
     let b_seconds = b_dt.instant() as f64 / 1_000_000.0;
     let expected = numeric_distance(a_seconds, b_seconds, CUTOFF_DISTANCE_FOR_PAIRS);
 
+    let opts = DiffOptions::default();
+    let memo = IgnoreOrderMemo::new();
     let (d, _) = super::distance::rough_distance(
         &a,
         &b,
         CUTOFF_DISTANCE_FOR_PAIRS,
         0,
-        &DiffOptions::default(),
-        &super::IgnoreOrderMemo::new(),
+        DiffCtx {
+            opts: &opts,
+            memo: &memo,
+        },
     )
     .unwrap();
     assert!(
@@ -2218,8 +2269,18 @@ fn calendar_values_count_as_one_structural_node() {
 fn a_datetime_leaf_counts_as_changed_only_when_the_instants_differ() {
     let opts = DiffOptions::default();
     let memo = IgnoreOrderMemo::new();
-    let count =
-        |a: &CValue, b: &CValue| super::distance::count_diff_leaves(a, b, 0, &opts, &memo).unwrap();
+    let count = |a: &CValue, b: &CValue| {
+        super::distance::count_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap()
+    };
 
     assert_eq!(
         count(
@@ -2237,8 +2298,18 @@ fn a_datetime_leaf_counts_as_changed_only_when_the_instants_differ() {
 fn a_time_leaf_counts_as_changed_only_by_plain_time_equality() {
     let opts = DiffOptions::default();
     let memo = IgnoreOrderMemo::new();
-    let count =
-        |a: &CValue, b: &CValue| super::distance::count_diff_leaves(a, b, 0, &opts, &memo).unwrap();
+    let count = |a: &CValue, b: &CValue| {
+        super::distance::count_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap()
+    };
 
     // Two aware values at the same offset-adjusted instant: equal.
     assert_eq!(
@@ -2266,7 +2337,7 @@ fn a_time_leaf_counts_as_changed_only_by_plain_time_equality() {
 #[test]
 fn dist_id_handles_time_and_timedelta_leaves_consistently_with_equality() {
     let memo = IgnoreOrderMemo::new();
-    let id = |value: &CValue| super::hash::dist_id(value, &memo);
+    let id = |value: &CValue| super::dist_id::dist_id(value, &memo);
     assert_eq!(
         id(&ctime(10, 0, 0, 0, Some(0))),
         id(&ctime(12, 0, 0, 0, Some(2 * 3600)))
@@ -2283,8 +2354,18 @@ fn dist_id_handles_time_and_timedelta_leaves_consistently_with_equality() {
 fn a_timedelta_leaf_counts_as_changed_only_when_the_exact_value_differs() {
     let opts = DiffOptions::default();
     let memo = IgnoreOrderMemo::new();
-    let count =
-        |a: &CValue, b: &CValue| super::distance::count_diff_leaves(a, b, 0, &opts, &memo).unwrap();
+    let count = |a: &CValue, b: &CValue| {
+        super::distance::count_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap()
+    };
 
     assert_eq!(count(&ctimedelta(0, 1, 0), &ctimedelta(0, 1, 0)), 0);
     assert_eq!(count(&ctimedelta(0, 1, 0), &ctimedelta(0, 2, 0)), 1);
@@ -2639,8 +2720,18 @@ fn a_frozenset_hashes_by_membership_and_apart_from_a_tuple() {
 fn count_diff_leaves_of_two_sets_counts_added_and_removed_items() {
     let memo = IgnoreOrderMemo::new();
     let opts = DiffOptions::default();
-    let count =
-        |a: &CValue, b: &CValue| super::distance::count_diff_leaves(a, b, 0, &opts, &memo).unwrap();
+    let count = |a: &CValue, b: &CValue| {
+        super::distance::count_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap()
+    };
 
     assert_eq!(
         count(
@@ -3164,7 +3255,7 @@ fn distance_memo_only_caches_container_pairs_when_enabled() {
 
 // --- DistId interning stack safety ---
 
-/// [`super::hash::dist_id`] walks the value with an explicit stack, never native
+/// [`super::dist_id::dist_id`] walks the value with an explicit stack, never native
 /// recursion, so interning a distance-cache key can never overflow the native
 /// stack however deep the value.
 #[test]
@@ -3178,8 +3269,8 @@ fn dist_id_interning_does_not_overflow_the_native_stack() {
                 value = carr(vec![value]);
             }
             let memo = IgnoreOrderMemo::new();
-            let first = super::hash::dist_id(&value, &memo);
-            let second = super::hash::dist_id(&value, &memo);
+            let first = super::dist_id::dist_id(&value, &memo);
+            let second = super::dist_id::dist_id(&value, &memo);
             assert_eq!(first, second);
         })
         .expect("probe thread spawns");
@@ -3220,7 +3311,7 @@ fn ignore_order_memo_at_default_budget_on_plain_thread() {
         .expect("default-budget ignore_order diff completes on an ordinary stack");
 }
 
-/// [`super::hash::dist_id`] assigns equal ids to `Value`-equal shapes built
+/// [`super::dist_id::dist_id`] assigns equal ids to `Value`-equal shapes built
 /// differently: signed zeros, reordered sets/frozensets, naive and aware
 /// datetimes at one instant, and shifted-offset datetimes.
 #[test]
@@ -3268,8 +3359,8 @@ fn dist_id_agrees_with_equality_on_tricky_equal_values() {
     for (a, b) in pairs {
         assert_eq!(a, b, "test inputs must be Value-equal: {a:?} vs {b:?}");
         assert_eq!(
-            super::hash::dist_id(a, &memo),
-            super::hash::dist_id(b, &memo),
+            super::dist_id::dist_id(a, &memo),
+            super::dist_id::dist_id(b, &memo),
             "equal values must share a DistId: {a:?} vs {b:?}"
         );
     }
@@ -3285,12 +3376,12 @@ fn dist_id_keeps_distinct_nans_unequal() {
 
     assert_ne!(nan_a, nan_b, "two NaN values are never Value-equal");
     assert_ne!(
-        super::hash::dist_id(&nan_a, &memo),
-        super::hash::dist_id(&nan_b, &memo),
+        super::dist_id::dist_id(&nan_a, &memo),
+        super::dist_id::dist_id(&nan_b, &memo),
     );
     assert_ne!(
-        super::hash::dist_id(&nan_a, &memo),
-        super::hash::dist_id(&nan_a, &memo),
+        super::dist_id::dist_id(&nan_a, &memo),
+        super::dist_id::dist_id(&nan_a, &memo),
     );
 }
 
@@ -3488,8 +3579,8 @@ proptest! {
         let twin = structural_twin(&value, false);
         prop_assert_eq!(&value, &twin);
         prop_assert_eq!(
-            super::hash::dist_id(&value, &memo),
-            super::hash::dist_id(&twin, &memo)
+            super::dist_id::dist_id(&value, &memo),
+            super::dist_id::dist_id(&twin, &memo)
         );
 
         // A set of the value wrapped, built from two orders, stays equal.
@@ -3497,8 +3588,8 @@ proptest! {
         let s2 = CValue::Set(SetItems::new(vec![cv(&json!("z")), value, CValue::Null]));
         prop_assert_eq!(&s1, &s2);
         prop_assert_eq!(
-            super::hash::dist_id(&s1, &memo),
-            super::hash::dist_id(&s2, &memo)
+            super::dist_id::dist_id(&s1, &memo),
+            super::dist_id::dist_id(&s2, &memo)
         );
     }
 }
@@ -3592,8 +3683,16 @@ proptest! {
                 (in_list(old), in_list(new)),
                 (in_dict(old), in_dict(new)),
             ] {
-                let mirror =
-                    super::distance::count_diff_leaves(&old, &new, 0, &opts, &IgnoreOrderMemo::new());
+                let memo = IgnoreOrderMemo::new();
+                let mirror = super::distance::count_diff_leaves(
+                    &old,
+                    &new,
+                    0,
+                    DiffCtx {
+                        opts: &opts,
+                        memo: &memo,
+                    },
+                );
                 let report = crate::diff::diff_with_options(&old, &new, &opts)
                     .map(|report| report.distance_leaf_length())
                     .map_err(Box::new);
@@ -3671,8 +3770,18 @@ fn a_collapsed_custom_object_pair_counts_the_new_objects_dict_len() {
         unreachable!("both are objects");
     };
     let opts = DiffOptions::default();
+    let memo = IgnoreOrderMemo::new();
     assert_eq!(
-        super::distance::count_object_diff_leaves(a, b, 0, &opts, &IgnoreOrderMemo::new()).unwrap(),
+        super::distance::count_object_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap(),
         5
     );
 }
@@ -3867,8 +3976,18 @@ fn a_cycle_token_reports_nothing_on_the_first_side_and_is_compared_on_the_second
 fn a_first_side_cycle_token_or_one_python_object_counts_no_distance() {
     let memo = IgnoreOrderMemo::new();
     let opts = DiffOptions::default();
-    let leaves =
-        |a: &CValue, b: &CValue| super::distance::count_diff_leaves(a, b, 0, &opts, &memo).unwrap();
+    let leaves = |a: &CValue, b: &CValue| {
+        super::distance::count_diff_leaves(
+            a,
+            b,
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap()
+    };
     assert_eq!(
         (
             leaves(&ccycle(), &cv(&json!([1, 2]))),
@@ -3926,8 +4045,16 @@ fn a_resolved_token_counts_the_distance_of_its_value() {
     let memo = IgnoreOrderMemo::with_resolver(&mut resolver);
     let opts = DiffOptions::default();
     assert_eq!(
-        super::distance::count_diff_leaves(&copaque("1"), &cv(&json!([1, 3])), 0, &opts, &memo)
-            .unwrap(),
+        super::distance::count_diff_leaves(
+            &copaque("1"),
+            &cv(&json!([1, 3])),
+            0,
+            DiffCtx {
+                opts: &opts,
+                memo: &memo,
+            },
+        )
+        .unwrap(),
         1
     );
 }
@@ -4369,7 +4496,7 @@ fn dist_id_covers_other_keys_bigints_and_failed_objects_without_instance() {
     use crate::value::Number;
 
     let memo = IgnoreOrderMemo::new();
-    let id = |v: &CValue| super::hash::dist_id(v, &memo);
+    let id = |v: &CValue| super::dist_id::dist_id(v, &memo);
 
     let big = |s: &str| CValue::Number(Number::from_bigint(s.parse().expect("integer")));
     let huge = "1".to_string() + &"0".repeat(40);
@@ -4446,10 +4573,7 @@ fn may_resolve_tokens_uses_report_free_path_without_tokens_and_falls_back_with_t
         a = carr(vec![cv(&json!("pad")), a]);
         b = carr(vec![cv(&json!("pad")), b]);
     }
-    let opts = DiffOptions {
-        ignore_order: true,
-        max_depth: 512,
-    };
+    let opts = ignore_order_opts(crate::diff::DEFAULT_MAX_DEPTH);
     let report = crate::diff::diff_with_options_memo(&a, &b, &opts, &memo).unwrap();
     assert!(!report.is_empty());
     assert!(
@@ -4462,7 +4586,8 @@ fn may_resolve_tokens_uses_report_free_path_without_tokens_and_falls_back_with_t
     memo.with_pinned_nodes(true, || {
         assert!(!memo.may_resolve_tokens());
         let list = carr(vec![ccycle()]);
-        super::check_value_depth_cached(&[], &list, 0, 512, &memo).unwrap();
+        super::check_value_depth_cached(&[], &list, 0, crate::diff::DEFAULT_MAX_DEPTH, &memo)
+            .unwrap();
         assert!(memo.may_resolve_tokens());
     });
 }
@@ -4479,40 +4604,35 @@ fn pinned_nodes_guard_and_depth_edges_are_exact() {
 
     let depth_memo = IgnoreOrderMemo::new();
     depth_memo.with_pinned_nodes(true, || {
-        let child = carr(vec![carr(vec![cv(&json!(1))])]); // height = 2
-        super::check_value_depth_cached(&[], &child, 0, 10, &depth_memo).unwrap();
-        // Root cached-height boundary: height (2) == limit (2) succeeds; height > limit (1) fails.
-        super::check_value_depth_cached(&[], &child, 8, 10, &depth_memo).unwrap();
-        assert!(super::check_value_depth_cached(&[], &child, 9, 10, &depth_memo).is_err());
-
-        // Cached child inside parent: rel_depth (1) + height (2) == limit (3) succeeds; > limit (2) fails.
-        let parent = carr(vec![cv(&json!(0)), child]);
-        super::check_value_depth_cached(&[], &parent, 7, 10, &depth_memo).unwrap();
-        let parent_overflow = carr(vec![cv(&json!(0)), carr(vec![carr(vec![cv(&json!(2))])])]);
-        let cached_grandchild = match &parent_overflow {
+        let parent = carr(vec![cv(&json!(0)), carr(vec![carr(vec![cv(&json!(1))])])]);
+        let child = match &parent {
             CValue::Array(items) => &items[1],
             _ => unreachable!(),
         };
-        super::check_value_depth_cached(&[], cached_grandchild, 0, 10, &depth_memo).unwrap();
-        assert!(
-            super::check_value_depth_cached(&[], &parent_overflow, 8, 10, &depth_memo).is_err()
-        );
+        // Cache `child` (height = 2) in place so both root-cached and child-cached hits share its address.
+        super::check_value_depth_cached(&[], child, 0, 10, &depth_memo).unwrap();
+        super::check_value_depth_cached(&[], child, 8, 10, &depth_memo).unwrap();
+        assert!(super::check_value_depth_cached(&[], child, 9, 10, &depth_memo).is_err());
+
+        // Cached child inside `parent`: rel_depth (1) + height (2) == limit (3) succeeds; > limit (2) fails.
+        assert!(super::check_value_depth_cached(&[], &parent, 8, 10, &depth_memo).is_err());
+        super::check_value_depth_cached(&[], &parent, 7, 10, &depth_memo).unwrap();
     });
 
     let deep_item = carr(vec![cv(&json!(1))]);
     let shallow_item = cv(&json!(1));
-    let opts_d1 = DiffOptions {
-        ignore_order: true,
-        max_depth: 1,
-    };
+    let opts_d1 = ignore_order_opts(1);
     let m = IgnoreOrderMemo::new();
+    let ctx = DiffCtx {
+        opts: &opts_d1,
+        memo: &m,
+    };
     assert!(
         super::count_ignore_order_array_diff_leaves(
             std::slice::from_ref(&deep_item),
             std::slice::from_ref(&shallow_item),
             0,
-            &opts_d1,
-            &m,
+            ctx,
         )
         .is_err()
     );
@@ -4521,8 +4641,7 @@ fn pinned_nodes_guard_and_depth_edges_are_exact() {
             std::slice::from_ref(&shallow_item),
             std::slice::from_ref(&deep_item),
             0,
-            &opts_d1,
-            &m,
+            ctx,
         )
         .is_err()
     );
@@ -4540,16 +4659,16 @@ fn dist_id_type_edges_and_container_key_are_exact() {
         Some(Arc::from("MyList")),
     ));
     assert_ne!(
-        super::hash::dist_id(&plain_list, &memo),
-        super::hash::dist_id(&sub_list, &memo)
+        super::dist_id::dist_id(&plain_list, &memo),
+        super::dist_id::dist_id(&sub_list, &memo)
     );
 
     let plain_set = CValue::Set(SetItems::new(vec![cv(&json!(1))]));
     let sub_set =
         CValue::Set(SetItems::new(vec![cv(&json!(1))]).with_type_name(Some(Arc::from("MySet"))));
     assert_ne!(
-        super::hash::dist_id(&plain_set, &memo),
-        super::hash::dist_id(&sub_set, &memo)
+        super::dist_id::dist_id(&plain_set, &memo),
+        super::dist_id::dist_id(&sub_set, &memo)
     );
 
     let make_obj = |identity: &str, class_attrs: Vec<Arc<str>>| {
@@ -4572,12 +4691,12 @@ fn dist_id_type_edges_and_container_key_are_exact() {
     let obj_b = make_obj("m2.C", Vec::new());
     let obj_c = make_obj("m1.C", vec![Arc::from("x")]);
     assert_ne!(
-        super::hash::dist_id(&obj_a, &memo),
-        super::hash::dist_id(&obj_b, &memo)
+        super::dist_id::dist_id(&obj_a, &memo),
+        super::dist_id::dist_id(&obj_b, &memo)
     );
     assert_ne!(
-        super::hash::dist_id(&obj_a, &memo),
-        super::hash::dist_id(&obj_c, &memo)
+        super::dist_id::dist_id(&obj_a, &memo),
+        super::dist_id::dist_id(&obj_c, &memo)
     );
 
     // Cached child DistId avoids re-walking the child container.
@@ -4588,9 +4707,9 @@ fn dist_id_type_edges_and_container_key_are_exact() {
             CValue::Array(items) => &items[0],
             _ => unreachable!(),
         };
-        let _ = super::hash::dist_id(child, &walk_memo);
+        let _ = super::dist_id::dist_id(child, &walk_memo);
         let before = walk_memo.node_walk_count();
-        let _ = super::hash::dist_id(&nested, &walk_memo);
+        let _ = super::dist_id::dist_id(&nested, &walk_memo);
         assert_eq!(walk_memo.node_walk_count() - before, 1);
     });
 

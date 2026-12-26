@@ -19,7 +19,8 @@ pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxH
 /// `member_content`, and `tuple_ids` in `IgnoreOrderMemo` are `BTreeMap`s with no
 /// `Hash` derive (`O(log n)` worst case; `MemberContent::UnhashableDict` walks its
 /// `ItemKey` tree per probe), and `is_below_threshold_to_diff_deeper` merges sorted
-/// keys without a table. Bound untrusted input against `O(N²)` pairing regardless.
+/// `str` keys without a table (`BTreeMap`/`BTreeSet` for non-`str` keys). Bound
+/// untrusted input against `O(N²)` pairing regardless.
 ///
 /// Float keys (`ScalarItemKey`, `ScalarKey`, `DistNode`) and `NodePtr` mix bits via
 /// [`mix_float_bits`](crate::lcs::mix_float_bits) (every `NaN` in `ScalarItemKey`

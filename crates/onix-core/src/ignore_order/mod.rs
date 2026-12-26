@@ -7,6 +7,7 @@
 //! - **Pair** — gate on overlap, then greedily match by structural distance.
 //! - **Distance** — rank candidate pairs; never an equality check.
 
+mod dist_id;
 mod distance;
 mod fxhash;
 mod hash;
@@ -25,10 +26,17 @@ use crate::path::PathSegment;
 use crate::report::Report;
 use crate::value::Value;
 
+use dist_id::dist_id;
 use distance::{count_diff_leaves, item_length_cached};
 use fxhash::{HashMap, HashSet};
-use hash::{HashedList, ItemKeyId, dist_id};
+use hash::{HashedList, ItemKeyId};
 use pairing::compute_pairs;
+
+#[derive(Clone, Copy)]
+pub(super) struct DiffCtx<'a, 'r> {
+    pub(super) opts: &'a DiffOptions,
+    pub(super) memo: &'a IgnoreOrderMemo<'r>,
+}
 
 pub(crate) use distance::{
     is_below_threshold_to_diff_deeper, item_length, match_dict_keys, type_change_leaf_length,
@@ -78,13 +86,14 @@ pub(crate) fn ignore_order_array_diff(
         })?;
     }
 
+    let ctx = DiffCtx { opts, memo };
     let MatchedLists {
         t1,
         t2,
         hashes_added,
         hashes_removed,
         pairs,
-    } = match match_hashed_lists(a, b, depth, opts, memo) {
+    } = match match_hashed_lists(a, b, depth, ctx) {
         Ok(matched) => matched,
         Err(error) => return Err(*error.under(path)),
     };
@@ -133,23 +142,24 @@ pub(crate) fn ignore_order_array_diff(
 /// `Report`-free leaf count matching [`ignore_order_array_diff`] followed by
 /// `merge_mutual_add_removes` and `distance_leaf_length`, reusing memoized
 /// container-pair leaf counts instead of rebuilding child reports.
-pub(crate) fn count_ignore_order_array_diff_leaves(
+pub(super) fn count_ignore_order_array_diff_leaves(
     a: &[Value],
     b: &[Value],
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<usize, Box<Error>> {
     #[cfg(test)]
-    memo.record_node_walk();
+    ctx.memo.record_node_walk();
 
     for (idx, item) in a.iter().enumerate() {
         let seg = [PathSegment::Index(idx)];
-        check_value_depth_cached(&seg, item, depth + 1, opts.max_depth, memo).map_err(Box::new)?;
+        check_value_depth_cached(&seg, item, depth + 1, ctx.opts.max_depth, ctx.memo)
+            .map_err(Box::new)?;
     }
     for (idx, item) in b.iter().enumerate() {
         let seg = [PathSegment::Index(idx)];
-        check_value_depth_cached(&seg, item, depth + 1, opts.max_depth, memo).map_err(Box::new)?;
+        check_value_depth_cached(&seg, item, depth + 1, ctx.opts.max_depth, ctx.memo)
+            .map_err(Box::new)?;
     }
 
     let MatchedLists {
@@ -158,7 +168,7 @@ pub(crate) fn count_ignore_order_array_diff_leaves(
         hashes_added,
         hashes_removed,
         pairs,
-    } = match_hashed_lists(a, b, depth, opts, memo)?;
+    } = match_hashed_lists(a, b, depth, ctx)?;
 
     let mut total = 0;
     let mut consumed_removed: HashSet<ItemKeyId> = HashSet::default();
@@ -170,25 +180,26 @@ pub(crate) fn count_ignore_order_array_diff_leaves(
         if let Some(&removed_key) = pairs.get(&added_key) {
             consumed_removed.insert(removed_key);
             let (old_idx, old_value) = t1.get(removed_key);
-            check_traversal_depth(&[PathSegment::Index(old_idx)], depth, opts.max_depth)
+            check_traversal_depth(&[PathSegment::Index(old_idx)], depth, ctx.opts.max_depth)
                 .map_err(Box::new)?;
-            let cached_leaves = if memo.caching_enabled()
-                && memo.is_container_key(removed_key)
-                && memo.is_container_key(added_key)
+            let cached_leaves = if ctx.memo.caching_enabled()
+                && ctx.memo.is_container_key(removed_key)
+                && ctx.memo.is_container_key(added_key)
             {
-                memo.get(&(dist_id(old_value, memo), dist_id(new_value, memo)))
+                ctx.memo
+                    .get(&(dist_id(old_value, ctx.memo), dist_id(new_value, ctx.memo)))
                     .map(|entry| entry.diff_length)
             } else {
                 None
             };
             total += match cached_leaves {
                 Some(leaves) => leaves,
-                None => count_diff_leaves(old_value, new_value, depth, opts, memo)
+                None => count_diff_leaves(old_value, new_value, depth, ctx)
                     .map_err(|error| error.under(&[PathSegment::Index(old_idx)]))?,
             };
         } else {
             unpaired_added_indices.insert(new_idx);
-            total += item_length_cached(new_value, memo);
+            total += item_length_cached(new_value, ctx.memo);
         }
     }
 
@@ -200,7 +211,7 @@ pub(crate) fn count_ignore_order_array_diff_leaves(
         // A removed item at an unpaired added item's index merges into one
         // `values_changed`, whose leaf length keeps only `new_value`.
         if !unpaired_added_indices.contains(&old_idx) {
-            total += item_length_cached(old_value, memo);
+            total += item_length_cached(old_value, ctx.memo);
         }
     }
 
@@ -211,11 +222,10 @@ fn match_hashed_lists<'a>(
     a: &'a [Value],
     b: &'a [Value],
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<MatchedLists<'a>, Box<Error>> {
-    let t1 = HashedList::build(a, memo);
-    let t2 = HashedList::build(b, memo);
+    let t1 = HashedList::build(a, ctx.memo);
+    let t2 = HashedList::build(b, ctx.memo);
 
     let hashes_added: Vec<ItemKeyId> = t2
         .distinct_order
@@ -241,7 +251,7 @@ fn match_hashed_lists<'a>(
     };
 
     let pairs = if get_pairs {
-        compute_pairs(&hashes_added, &hashes_removed, &t1, &t2, depth, opts, memo)?
+        compute_pairs(&hashes_added, &hashes_removed, &t1, &t2, depth, ctx)?
     } else {
         HashMap::default()
     };
@@ -300,42 +310,43 @@ fn check_value_depth_cached(
     let mut heights: Vec<usize> = Vec::new();
 
     while let Some(frame) = stack.pop() {
-        let DepthFrame::Enter(node, rel_depth) = frame else {
-            let DepthFrame::Exit(node, child_count) = frame else {
-                unreachable!()
-            };
-            let start = heights.len() - child_count;
-            let height = 1 + heights.drain(start..).max().unwrap_or(0);
-            memo.cache_height(node, height);
-            heights.push(height);
-            continue;
-        };
-        note_if_token(node, memo);
-        let children = node.children();
-        if !children.is_container() {
-            heights.push(0);
-            continue;
-        }
-        if let Some(height) = memo.cached_height(node) {
-            if rel_depth.saturating_add(height) > limit {
-                return Err(max_depth_error(path, max_depth));
+        match frame {
+            DepthFrame::Enter(node, rel_depth) => {
+                note_if_token(node, memo);
+                let children = node.children();
+                if !children.is_container() {
+                    heights.push(0);
+                    continue;
+                }
+                let cached = memo.cached_height(node);
+                if cached.is_some_and(|height| rel_depth.saturating_add(height) > limit) {
+                    return Err(max_depth_error(path, max_depth));
+                }
+                if let Some(height) = cached {
+                    heights.push(height);
+                    continue;
+                }
+                #[cfg(test)]
+                memo.record_node_walk();
+                let child_count = children.len();
+                if child_count == 0 {
+                    memo.cache_height(node, 0);
+                    heights.push(0);
+                    continue;
+                }
+                if rel_depth >= limit {
+                    return Err(max_depth_error(path, max_depth));
+                }
+                stack.push(DepthFrame::Exit(node, child_count));
+                stack.extend(children.map(|item| DepthFrame::Enter(item, rel_depth + 1)));
             }
-            heights.push(height);
-            continue;
+            DepthFrame::Exit(node, child_count) => {
+                let start = heights.len() - child_count;
+                let height = 1 + heights.drain(start..).max().unwrap_or(0);
+                memo.cache_height(node, height);
+                heights.push(height);
+            }
         }
-        #[cfg(test)]
-        memo.record_node_walk();
-        let child_count = children.len();
-        if child_count == 0 {
-            memo.cache_height(node, 0);
-            heights.push(0);
-            continue;
-        }
-        if rel_depth >= limit {
-            return Err(max_depth_error(path, max_depth));
-        }
-        stack.push(DepthFrame::Exit(node, child_count));
-        stack.extend(children.map(|item| DepthFrame::Enter(item, rel_depth + 1)));
     }
 
     Ok(())

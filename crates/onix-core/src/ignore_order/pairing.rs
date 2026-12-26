@@ -3,14 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::diff::DiffOptions;
 use crate::error::Error;
 use crate::path::PathSegment;
 
-use super::IgnoreOrderMemo;
+use super::DiffCtx;
+use super::dist_id::{DistId, dist_id};
 use super::distance::{Distance, rough_distance};
 use super::fxhash::{HashMap, HashSet};
-use super::hash::{DistId, HashedList, ItemKeyId, dist_id};
+use super::hash::{HashedList, ItemKeyId};
 use super::memo::CachedDistance;
 
 /// `DeepDiff`'s `cutoff_distance_for_pairs` default: a candidate pair whose [`rough_distance`] is
@@ -35,27 +35,30 @@ impl AddedCandidates {
 /// `DeepDiff`'s `_get_most_in_common_pairs_in_iterables`: greedy pairing of `(added, removed)`
 /// candidates within [`CUTOFF_DISTANCE_FOR_PAIRS`], draining distance buckets ascending and each
 /// bucket LIFO with no `break`. See `docs/design/ignore-order.md`, "Pair".
-pub(crate) fn compute_pairs(
+pub(super) fn compute_pairs(
     hashes_added: &[ItemKeyId],
     hashes_removed: &[ItemKeyId],
     t1: &HashedList<'_>,
     t2: &HashedList<'_>,
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<HashMap<ItemKeyId, ItemKeyId>, Box<Error>> {
     let mut most_in_common_pairs: HashMap<ItemKeyId, AddedCandidates> = HashMap::default();
     let mut distances_to_from_hashes: BTreeMap<Distance, Vec<ItemKeyId>> = BTreeMap::new();
 
     // Container candidates get one hash-consed `DistId` each (issue #31).
-    let caching = memo.caching_enabled();
+    let caching = ctx.memo.caching_enabled();
     let added_dist: Vec<Option<DistId>> = hashes_added
         .iter()
-        .map(|&key| (caching && memo.is_container_key(key)).then(|| dist_id(t2.get(key).1, memo)))
+        .map(|&key| {
+            (caching && ctx.memo.is_container_key(key)).then(|| dist_id(t2.get(key).1, ctx.memo))
+        })
         .collect();
     let removed_dist: Vec<Option<DistId>> = hashes_removed
         .iter()
-        .map(|&key| (caching && memo.is_container_key(key)).then(|| dist_id(t1.get(key).1, memo)))
+        .map(|&key| {
+            (caching && ctx.memo.is_container_key(key)).then(|| dist_id(t1.get(key).1, ctx.memo))
+        })
         .collect();
 
     for (added_idx, &added_key) in hashes_added.iter().enumerate() {
@@ -63,15 +66,8 @@ pub(crate) fn compute_pairs(
         for (removed_idx, &removed_key) in hashes_removed.iter().enumerate() {
             let (old_idx, removed_value) = t1.get(removed_key);
             let cache_key = removed_dist[removed_idx].zip(added_dist[added_idx]);
-            let distance = pair_distance(
-                removed_value,
-                added_value,
-                cache_key,
-                old_idx,
-                depth,
-                opts,
-                memo,
-            )?;
+            let distance =
+                pair_distance(removed_value, added_value, cache_key, old_idx, depth, ctx)?;
             if distance >= CUTOFF_DISTANCE_FOR_PAIRS {
                 continue;
             }
@@ -101,10 +97,9 @@ fn pair_distance(
     cache_key: Option<(DistId, DistId)>,
     old_idx: usize,
     depth: usize,
-    opts: &DiffOptions,
-    memo: &IgnoreOrderMemo,
+    ctx: DiffCtx<'_, '_>,
 ) -> Result<f64, Box<Error>> {
-    if let Some(cached) = cache_key.and_then(|key| memo.get(&key)) {
+    if let Some(cached) = cache_key.and_then(|key| ctx.memo.get(&key)) {
         return Ok(cached.distance);
     }
     let (computed, diff_length) = rough_distance(
@@ -112,12 +107,11 @@ fn pair_distance(
         added_value,
         CUTOFF_DISTANCE_FOR_PAIRS,
         depth,
-        opts,
-        memo,
+        ctx,
     )
     .map_err(|error| error.under(&[PathSegment::Index(old_idx)]))?;
     if let (Some(key), Some(diff_length)) = (cache_key, diff_length) {
-        memo.put(
+        ctx.memo.put(
             key,
             CachedDistance {
                 distance: computed,
