@@ -8,7 +8,7 @@ position, for one list level (`a` = old, `b` = new).
 Each item reduces to a canonical equivalence key: type-tagged scalars,
 order/count-insensitive nested containers, a custom object by class
 name plus its attributes, and an unconvertible value or class
-attribute by object identity (`keyed`). Each list keeps only its
+attribute by object identity (`item_key_id`). Each list keeps only its
 distinct keys, first-occurrence order; a repeated value's other
 occurrences are invisible in the output, and a matched key is never
 revisited.
@@ -33,10 +33,10 @@ between two values, never an equality check.
 
 ## Distance memo
 
-Container candidate-pair distances are cached for the whole diff,
-keyed by each side's exact structural identity, bounding a subtree
-pair's own trial diff to one computation regardless of how many
-candidates embed it.
+Candidate-pair distances and leaf counts cache by `DistId` (fresh ids
+for `NaN`/uninstanced `Failed`); list keys hash-cons to `ItemKeyId`,
+and a scoped `node_cache` caches per-node height, lengths, and ids
+while roots stay pinned (see `IgnoreOrderMemo` and `fxhash.rs`).
 
 A failed trial raises and caches nothing. The key is content only, so
 a hit also answers a deeper occurrence of the pair whose own trial
@@ -58,9 +58,8 @@ Two further tables share the memo's lifetime and key the same way
   by its equality id, keeping a naive/aware difference visible;
   comparison and rendering use the content id.
 
-The set-member and tuple tables are `BTreeMap`s with no `Hash` derive,
-as they are reached on the default (`ignore_order=false`) path; see
-the `IgnoreOrderMemo` struct doc and `fxhash.rs`'s table list.
+The set-member and tuple tables are `BTreeMap`s with no `Hash` derive
+(reached on `ignore_order=false`; see `IgnoreOrderMemo`, `fxhash.rs`).
 
 ## Walk
 
@@ -71,15 +70,15 @@ its own index.
 
 ## Bounds
 
-Pairing is `O(N²)` in unpaired elements per list level, with no
-`max_passes`/`max_diffs` cutoff. The distance memo turns the
-exponential cost across nesting levels into a polynomial one in time
-and memory, with one entry per distinct container pair.
+Pairing is `O(N²)` per list level with no `max_passes`/`max_diffs`
+cutoff. Without opaque or cycle tokens, hashing, pairing, and
+`count_ignore_order_array_diff_leaves` are `O(D)` on unbranched chains
+or bounded-diff combs (`O(D²)` report size/time with per-level diffs).
+When `may_resolve_tokens()` holds, `array_diff` trials run `O(D²)` on
+bounded-diff shapes and up to `O(D³)` on per-level diffs.
 
 ## Depth safety
 
-Item hashing and the distance fallback recurse natively, unlike the
-rest of this crate's traversal; every item is validated against the
-shared depth budget before hashing. The distance fallback's
-nested-array trial runs at the depth and under the `max_depth` the
-pair's own diff gets (see `rough_distance`'s doc).
+Item hashing and the distance fallback recurse natively behind
+`check_value_depth_cached`; `dist_id` walks iteratively so `DistId`
+interning is stack-safe at any depth (see `rough_distance`).

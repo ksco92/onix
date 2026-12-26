@@ -22,7 +22,7 @@ use crate::errors::map_diff_error;
 pub(crate) const MAX_DEPTH_CEILING: usize = 20_000;
 
 /// Native stack per level of the recursive diff engine: the debug worst case,
-/// the `pairing` shape (6,721 bytes/level on macOS and Linux) of
+/// the `pairing` shape (6,898 bytes/level on macOS and Linux) of
 /// `crates/onix-core/examples/stack_frame_cost.rs`, rounded up to a power of
 /// two. The Makefile's `stack-check` target passes this value to the example.
 const PER_LEVEL_STACK_BYTES: usize = 8_192;
@@ -52,8 +52,8 @@ const _: () = assert!(worker_stack_bytes(DEFAULT_MAX_DEPTH) == 8_388_608);
 /// serializing or dropping its result) may run directly on the calling
 /// thread; anything deeper is routed to the sized worker. Sized for thread
 /// stacks of 512 KiB and up, the common server-executor size: 32 levels of
-/// the debug `pairing` cost (6,721 bytes/level, from
-/// `crates/onix-core/examples/stack_frame_cost.rs`) is 215,072 bytes, against
+/// the debug `pairing` cost (6,898 bytes/level, from
+/// `crates/onix-core/examples/stack_frame_cost.rs`) is 220,736 bytes, against
 /// 524,288. A thread configured near Python's 32 KiB minimum can still
 /// overflow on inline work.
 const MAX_INLINE_DEPTH: usize = 32;

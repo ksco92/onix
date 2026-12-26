@@ -43,7 +43,7 @@ bytes/level, as the range across macOS and Linux:
 | --- | --- | --- |
 | `list` | 3,859-4,000 | 1,327-1,360 |
 | `dict` | 3,587-3,793 | 896-911 |
-| `pairing` | 6,721 | 2,455-2,582 |
+| `pairing` | 6,898 | 2,455-2,582 |
 
 `pairing` is the worst case (an `ignore_order` list nested at every
 level beside two shared strings). `guard.rs` (in `onix-py`) sizes its
@@ -71,7 +71,7 @@ stack overflow.
 In release, the worst figure (`pairing`) needs about 1,325,000
 bytes, 63% of an ordinary 2 MiB thread. In debug, plain lists
 need about 2,052,000 bytes, a 2.2% margin under 2 MiB, and `pairing`
-needs about 3,448,000, so a 4 MiB thread.
+needs about 3,539,000, so a 4 MiB thread.
 
 Per-function frame size is part of this bound — see `array_diff`'s
 Stack-footprint note for why its scalar-branch locals are kept out of

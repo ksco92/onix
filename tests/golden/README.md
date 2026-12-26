@@ -323,9 +323,9 @@ whole into a report), and `difflib`'s `b2j` matches one repeated NaN object to
 itself where `onix` never matches. Both are stated in the docs of
 `SetItems::new` (`crates/onix-core/src/value.rs`) and `ScalarKey::Nan`
 (`crates/onix-core/src/lcs.rs`);
-`dist_key_hash_collision_on_distinct_nans_never_becomes_equality` in
-`crates/onix-core/src/ignore_order/tests.rs` asserts that a hash collision
-between two distinct `NaN`s never becomes a false equality in the distance memo.
+`dist_id_keeps_distinct_nans_unequal` in
+`crates/onix-core/src/ignore_order/tests.rs` asserts that distinct `NaN`s
+receive distinct fresh `DistId`s in the distance memo.
 
 ## Custom objects: where onix differs
 
