@@ -42,8 +42,8 @@ pub(crate) enum DistObjectKey {
     Other(DistId),
 }
 
-/// One structural node of a [`Value`] with every child replaced by its
-/// [`DistId`], so interning and comparing one container level is `O(arity)`.
+/// One structural node of a [`Value`] with each child replaced by its [`DistId`],
+/// so interning and comparing one container level is `O(arity + bytes)`.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum DistNode {
     Null,
