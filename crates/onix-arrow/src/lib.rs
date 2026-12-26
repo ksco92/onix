@@ -58,6 +58,7 @@
 //! assert_eq!(diff.rows_added().num_rows(), 1);
 //! ```
 
+mod cell_reorder;
 mod error;
 mod json_rows;
 mod options;
