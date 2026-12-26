@@ -638,16 +638,12 @@ mod tests {
         assert_eq!(batch.schema(), out_schema);
     }
 
-    fn make_sharded_reorder(
-        key_arr: ArrayRef,
-        key_dt: DataType,
-        out_dt: DataType,
-        cell_width: usize,
-    ) -> (Reorder, Arc<Schema>) {
+    fn make_sharded_reorder(key_arr: ArrayRef, cell_width: usize) -> (Reorder, Arc<Schema>) {
         let n = key_arr.len();
-        let key_schema = Arc::new(Schema::new(vec![Field::new("k", key_dt, true)]));
+        let dt = key_arr.data_type().clone();
+        let key_schema = Arc::new(Schema::new(vec![Field::new("k", dt.clone(), true)]));
         let out_schema = Arc::new(Schema::new(vec![
-            Field::new("k", out_dt, true),
+            Field::new("k", dt, true),
             Field::new("column", DataType::Utf8, false),
             Field::new("old_value", DataType::Utf8, true),
             Field::new("new_value", DataType::Utf8, true),
@@ -704,27 +700,21 @@ mod tests {
             FixedSizeBinaryArray::try_from_iter((0..n).map(|i| [u8::try_from(i).unwrap(); 16]))
                 .unwrap(),
         );
-        let sharded_cases: Vec<(ArrayRef, DataType)> = vec![
-            (
-                Arc::new(Int64Array::from(
-                    (0..n)
-                        .map(|i| i64::try_from(i).unwrap())
-                        .collect::<Vec<_>>(),
-                )),
-                DataType::Int64,
-            ),
-            (
-                Arc::new(BooleanArray::from(
-                    (0..n).map(|i| i % 2 == 0).collect::<Vec<_>>(),
-                )),
-                DataType::Boolean,
-            ),
-            (fixed_narrow, DataType::FixedSizeBinary(16)),
+        let sharded_cases: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(
+                (0..n)
+                    .map(|i| i64::try_from(i).unwrap())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                (0..n).map(|i| i % 2 == 0).collect::<Vec<_>>(),
+            )),
+            fixed_narrow,
         ];
-        for (key_arr, dt) in sharded_cases {
+        for key_arr in sharded_cases {
+            let dt = key_arr.data_type().clone();
             let seq_before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
-            let (r_seq, out_schema) =
-                make_sharded_reorder(key_arr.clone(), dt.clone(), dt.clone(), 6);
+            let (r_seq, out_schema) = make_sharded_reorder(key_arr.clone(), 6);
             let seq = reorder_output_with_limits(
                 r_seq,
                 std::slice::from_ref(&dt),
@@ -736,7 +726,7 @@ mod tests {
             assert_eq!(SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get), seq_before);
             for threads in [2usize, 4, 8] {
                 let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
-                let (r_par, _) = make_sharded_reorder(key_arr.clone(), dt.clone(), dt.clone(), 6);
+                let (r_par, _) = make_sharded_reorder(key_arr.clone(), 6);
                 let par = reorder_output_with_limits(
                     r_par,
                     std::slice::from_ref(&dt),
@@ -772,14 +762,11 @@ mod tests {
                 .map(|i| i64::try_from(i).unwrap())
                 .collect::<Vec<_>>(),
         ));
-        let unsharded_cases: Vec<(ArrayRef, DataType, usize)> = vec![
-            (view_key, DataType::Utf8View, 6),
-            (fixed_wide, DataType::FixedSizeBinary(256), 6),
-            (int_key, DataType::Int64, 256),
-        ];
-        for (key_arr, dt, cell_w) in unsharded_cases {
-            let (r_seq, out_schema) =
-                make_sharded_reorder(key_arr.clone(), dt.clone(), dt.clone(), cell_w);
+        let unsharded_cases: Vec<(ArrayRef, usize)> =
+            vec![(view_key, 6), (fixed_wide, 6), (int_key, 256)];
+        for (key_arr, cell_w) in unsharded_cases {
+            let dt = key_arr.data_type().clone();
+            let (r_seq, out_schema) = make_sharded_reorder(key_arr.clone(), cell_w);
             let seq = reorder_output_with_limits(
                 r_seq,
                 std::slice::from_ref(&dt),
@@ -789,7 +776,7 @@ mod tests {
             )
             .unwrap();
             let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
-            let (r_par, _) = make_sharded_reorder(key_arr, dt.clone(), dt.clone(), cell_w);
+            let (r_par, _) = make_sharded_reorder(key_arr, cell_w);
             let par = reorder_output_with_limits(
                 r_par,
                 std::slice::from_ref(&dt),
