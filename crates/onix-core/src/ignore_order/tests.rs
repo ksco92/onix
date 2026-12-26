@@ -4567,12 +4567,7 @@ fn may_resolve_tokens_uses_report_free_path_without_tokens_and_falls_back_with_t
     assert!(memo.may_resolve_tokens());
 
     // Inside a pinned-node scope with no tokens, the Report-free path runs and stays linear.
-    let mut a = cv(&json!("left"));
-    let mut b = cv(&json!("right"));
-    for _ in 0..80 {
-        a = carr(vec![cv(&json!("pad")), a]);
-        b = carr(vec![cv(&json!("pad")), b]);
-    }
+    let (a, b) = (build_chain(80, 1), build_chain(80, 2));
     let opts = ignore_order_opts(crate::diff::DEFAULT_MAX_DEPTH);
     let report = crate::diff::diff_with_options_memo(&a, &b, &opts, &memo).unwrap();
     assert!(!report.is_empty());

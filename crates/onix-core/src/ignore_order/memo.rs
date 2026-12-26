@@ -84,16 +84,10 @@ impl Drop for PinnedNodesGuard<'_, '_> {
     }
 }
 
-/// The per-diff caches described in `docs/design/ignore-order.md`'s
-/// "Distance memo" section: pairwise container distances, hash-consed
-/// item/distance keys, per-node caches, tuple digests, and set-member
-/// digests, scoped to one diff run. Distance keys compare and hash in `O(1)`
-/// via interned [`DistId`]s; `ItemKeyNode`/`DistNode` intern one container
-/// level at a time; `MemberContent` keys compare by a full-tree walk (no
-/// `Hash`); a `PyHashKey` lookup makes `O(log n)` comparisons of the probed
-/// key's element bytes, a nested tuple comparing as one id; a big-integer
-/// leaf costs `O(digits)` per lookup; `super::fxhash`'s doc enumerates each
-/// table's cost.
+/// Per-diff caches (pairwise container distances, hash-consed `ItemKeyId` /
+/// `DistId` tables, scoped `node_cache`, tuple digests, and set-member
+/// digests): `O(1)` `DistId` distance keys; see `docs/design/ignore-order.md`
+/// ("Distance memo") and [`super::fxhash::FxHasher`].
 pub(crate) struct IgnoreOrderMemo<'r> {
     cache: RefCell<HashMap<DistanceKey, CachedDistance>>,
     /// Interns each 1-level `ItemKeyNode` to its [`ItemKeyId`] (`ignore_order=true` only).
