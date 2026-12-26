@@ -89,11 +89,9 @@ pub(crate) enum ItemKey {
     /// Key-sorted; keys are keyed recursively, so a non-`str` key or a lone surrogate works.
     Dict(BTreeMap<ItemKey, ItemKey>),
     /// A custom object keyed like [`ItemKey::Dict`], tagged by class `__name__` as
-    /// `DeepHash._prep_obj` does; classes sharing a name match when attributes do. Cost:
-    /// `fxhash.rs`.
+    /// `DeepHash._prep_obj` does; classes sharing a name match when attributes do.
     Object(Box<str>, BTreeMap<ItemKey, ItemKey>),
-    /// An [`ObjectKind::Opaque`](crate::value::ObjectKind) token, by its Python object's identity
-    /// (cost: `fxhash.rs`).
+    /// An [`ObjectKind::Opaque`](crate::value::ObjectKind) token, by its Python object's identity.
     Opaque(Box<str>),
 }
 

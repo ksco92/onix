@@ -74,9 +74,8 @@ Pairing is `O(N²)` per list level with no `max_passes`/`max_diffs`
 cutoff. Without opaque or cycle tokens, hashing, pairing, and
 `count_ignore_order_array_diff_leaves` are `O(D)` on unbranched chains
 or bounded-diff combs (`O(D²)` report size/time with per-level diffs).
-When `may_resolve_tokens()` is true (a resolver is attached and either
-a token was seen or `node_cache` is off), `array_diff` trials run
-`O(D²)` on bounded-diff shapes and up to `O(D³)` on per-level diffs.
+When `may_resolve_tokens()` holds, `array_diff` trials run `O(D²)` on
+bounded-diff shapes and up to `O(D³)` on per-level diffs.
 
 ## Depth safety
 
