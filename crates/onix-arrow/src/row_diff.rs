@@ -407,7 +407,7 @@ pub(super) fn decoded(column: &ArrayRef) -> Result<ArrayRef, TableDiffError> {
 /// The integer value of a boolean or any-width integer cell, folded to `i128`;
 /// `None` for any other type. Booleans map to `0`/`1`, so `true` hashes like the
 /// integer `1`.
-fn integer_value(array: &ArrayRef, row: usize) -> Option<i128> {
+pub(crate) fn integer_value(array: &dyn Array, row: usize) -> Option<i128> {
     Some(match array.data_type() {
         DataType::Boolean => i128::from(array.as_boolean().value(row)),
         DataType::Int8 => i128::from(array.as_primitive::<Int8Type>().value(row)),
@@ -466,7 +466,7 @@ fn hash_cell(
     // Bool and every integer width fold to one integer form (`1`, `1.0`, `true`
     // all hash equal); decimals fold to a common exact value; both handled first
     // so the match below stays short.
-    if let Some(value) = integer_value(array, row) {
+    if let Some(value) = integer_value(array.as_ref(), row) {
         hash_int(hasher, value);
         return Ok(());
     }
@@ -6445,19 +6445,6 @@ mod tests {
             before_res,
             "threads=1 must not take the resident cell path"
         );
-        let common_values = super::common_value_columns(left_schema, right_schema, key);
-        let has_dict_value = common_values.iter().any(|name| {
-            matches!(
-                left_schema.field_with_name(name).ok().map(Field::data_type),
-                Some(DataType::Dictionary(..))
-            ) || matches!(
-                right_schema
-                    .field_with_name(name)
-                    .ok()
-                    .map(Field::data_type),
-                Some(DataType::Dictionary(..))
-            )
-        });
         let stream_left = StreamingInput(left);
         let stream_right = StreamingInput(right);
         for threads in [2usize, 4, 8] {
@@ -6479,10 +6466,7 @@ mod tests {
                 parallel, baseline,
                 "threads={threads} streaming cell pass must match the sequential diff"
             );
-            if left.resident_batches().is_some()
-                && right.resident_batches().is_some()
-                && !has_dict_value
-            {
+            if left.resident_batches().is_some() && right.resident_batches().is_some() {
                 let s_before = super::cell_streaming_passes();
                 let r_before = crate::resident_cells::cell_resident_passes();
                 let resident =

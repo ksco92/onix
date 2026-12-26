@@ -1,11 +1,10 @@
 //! Zero-spill parallel row diff orchestration for resident (`MemoryInput`) tables.
 //!
-//! When both sides are already in memory, have uniform batch schemas fitting
-//! `u32` indices, and carry no dictionary-encoded value columns, this module
-//! avoids temporary IPC partition spills and the left-side re-read: hashing
-//! records flat `u64` row offsets and `resident_cells::diff_cells_resident`
-//! resolves changed rows to `(batch, row)` pairs before comparing directly
-//! against the resident batches.
+//! When both sides are already in memory with uniform batch schemas fitting
+//! `u32` indices, this module avoids temporary IPC partition spills and the
+//! left-side re-read: hashing records flat `u64` row offsets and
+//! `resident_cells::diff_cells_resident` resolves changed rows to `(batch, row)`
+//! pairs before comparing directly against the resident batches.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -36,7 +35,6 @@ impl<'a> ResidentSides<'a> {
         right: &'a impl TableInput,
         left_schema: &Schema,
         right_schema: &Schema,
-        member: &MemberPass<'_>,
     ) -> Option<Self> {
         let left_batches = left.resident_batches()?;
         let right_batches = right.resident_batches()?;
@@ -44,11 +42,6 @@ impl<'a> ResidentSides<'a> {
             return None;
         }
         if !schemas_match(left_batches, left_schema) || !schemas_match(right_batches, right_schema)
-        {
-            return None;
-        }
-        if has_dictionary_value(left_schema, &member.left_columns.value)
-            || has_dictionary_value(right_schema, &member.right_columns.value)
         {
             return None;
         }
@@ -66,12 +59,6 @@ fn fits_u32_layout(batches: &[RecordBatch]) -> bool {
 
 fn schemas_match(batches: &[RecordBatch], expected: &Schema) -> bool {
     batches.iter().all(|b| b.schema().as_ref() == expected)
-}
-
-fn has_dictionary_value(schema: &Schema, value_cols: &[usize]) -> bool {
-    value_cols
-        .iter()
-        .any(|&i| matches!(schema.field(i).data_type(), DataType::Dictionary(..)))
 }
 
 fn side_is_large(batches: &[RecordBatch]) -> bool {
@@ -602,8 +589,8 @@ fn build_resident_duplicates(
 }
 
 /// Runs the zero-spill parallel row diff when both inputs are large, uniform,
-/// dictionary-free in common value columns, and resident in memory; returns
-/// `Ok(None)` to let the caller take the sequential or streaming spill path.
+/// and resident in memory; returns `Ok(None)` to let the caller take the
+/// sequential or streaming spill path.
 pub(crate) fn try_diff_rows_resident(
     left: &impl TableInput,
     right: &impl TableInput,
@@ -616,8 +603,7 @@ pub(crate) fn try_diff_rows_resident(
     }
     let left_schema = left.schema();
     let right_schema = right.schema();
-    let Some(sides) =
-        ResidentSides::try_from_inputs(left, right, &left_schema, &right_schema, member)
+    let Some(sides) = ResidentSides::try_from_inputs(left, right, &left_schema, &right_schema)
     else {
         return Ok(None);
     };
@@ -777,8 +763,8 @@ mod tests {
         let _ = diff_tables(&small, &big, &opts_par).unwrap();
         assert!(cell_resident_passes() > before);
 
-        // Dictionary-encoded common value columns stay on the partitioned spill path
-        // so resident inputs cannot amplify full-table dictionary decodes.
+        // Dictionary-encoded value columns run on the resident path via O(1)
+        // dictionary-value lookup without decoding the full column.
         let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let dict_sch = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -800,7 +786,7 @@ mod tests {
         let diff =
             diff_tables(&make_dict(&["a", "b"]), &make_dict(&["a", "c"]), &opts_par).unwrap();
         crate::row_diff::set_min_parallel_rows_override(None);
-        assert_eq!(cell_resident_passes(), res_before);
+        assert_eq!(cell_resident_passes(), res_before + 1);
         assert_eq!(diff.summary().cells_changed, 1);
 
         let parts = vec![
@@ -824,17 +810,17 @@ mod tests {
     }
 
     #[test]
-    fn resident_falls_back_on_one_sided_dict_and_mismatched_schema() {
+    fn resident_handles_one_sided_dict_and_falls_back_on_mismatched_schema() {
         let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let dict_sch = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
-            Field::new("d", dict_dt.clone(), false),
+            Field::new("d", dict_dt.clone(), true),
         ]));
         let plain_sch = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
-            Field::new("d", DataType::Utf8, false),
+            Field::new("d", DataType::Utf8, true),
         ]));
-        let make_dict = |vals: &[&str]| {
+        let make_dict = |vals: &[Option<&str>]| {
             let s: ArrayRef = Arc::new(StringArray::from(vals.to_vec()));
             let d = arrow_cast::cast(&s, &dict_dt).unwrap();
             let ids: ArrayRef = Arc::new(Int64Array::from(
@@ -845,7 +831,7 @@ mod tests {
                 vec![RecordBatch::try_new(dict_sch.clone(), vec![ids, d]).unwrap()],
             )
         };
-        let make_plain = |vals: &[&str]| {
+        let make_plain = |vals: &[Option<&str>]| {
             let s: ArrayRef = Arc::new(StringArray::from(vals.to_vec()));
             let ids: ArrayRef = Arc::new(Int64Array::from(
                 (0..i64::try_from(vals.len()).unwrap()).collect::<Vec<_>>(),
@@ -855,18 +841,28 @@ mod tests {
                 vec![RecordBatch::try_new(plain_sch.clone(), vec![ids, s]).unwrap()],
             )
         };
+        let opts_seq = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let opts_par = TableDiffOptions::new(vec!["id".to_string()])
             .with_threads(NonZeroUsize::new(4).unwrap())
             .unwrap();
         crate::row_diff::set_min_parallel_rows_override(Some(0));
-        let res_before = cell_resident_passes();
         for (l, r) in [
-            (make_dict(&["a", "b"]), make_plain(&["a", "c"])),
-            (make_plain(&["a", "b"]), make_dict(&["a", "c"])),
+            (
+                make_dict(&[Some("a"), Some("b"), None, Some("d")]),
+                make_plain(&[Some("a"), Some("c"), Some("x"), None]),
+            ),
+            (
+                make_plain(&[Some("a"), Some("b"), None, Some("d")]),
+                make_dict(&[Some("a"), Some("c"), Some("x"), None]),
+            ),
         ] {
-            let diff = diff_tables(&l, &r, &opts_par).unwrap();
-            assert_eq!(cell_resident_passes(), res_before);
-            assert_eq!(diff.summary().cells_changed, 1);
+            let res_before = cell_resident_passes();
+            let seq = diff_tables(&l, &r, &opts_seq).unwrap();
+            let par = diff_tables(&l, &r, &opts_par).unwrap();
+            assert_eq!(cell_resident_passes(), res_before + 1);
+            assert_eq!(par.cells_changed(), seq.cells_changed());
         }
         let bad = MemoryInput::new(
             plain_sch.clone(),
@@ -884,7 +880,11 @@ mod tests {
                 .unwrap(),
             ],
         );
-        for (l, r) in [(&make_plain(&["a"]), &bad), (&bad, &make_plain(&["a"]))] {
+        let res_before = cell_resident_passes();
+        for (l, r) in [
+            (&make_plain(&[Some("a")]), &bad),
+            (&bad, &make_plain(&[Some("a")])),
+        ] {
             let _ = diff_tables(l, r, &opts_par);
             assert_eq!(cell_resident_passes(), res_before);
         }

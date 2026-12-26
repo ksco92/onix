@@ -28,8 +28,8 @@ use crate::row_diff::{
     CHANGE_BECAME_NON_NULL, CHANGE_BECAME_NULL, CHANGE_TYPE, CHANGE_VALUE, CellDiff,
     CollectedCells, RowHasher, SideRenderer, canonical_f64, cell_hash, cell_is_null,
     cells_changed_schema, check_distinct_renderings, column_rank_order, common_render_type,
-    indices_schema, is_type_change, join_results, kernel_comparable, read_error, render_key_arrays,
-    render_side,
+    indices_schema, integer_value, is_type_change, join_results, kernel_comparable, read_error,
+    render_key_arrays, render_side,
 };
 
 #[cfg(test)]
@@ -100,6 +100,40 @@ fn strip_timestamp_tz(array: &ArrayRef, unit: TimeUnit) -> ArrayRef {
     }
 }
 
+fn leaf_type(mut dt: &DataType) -> &DataType {
+    while let DataType::Dictionary(_, value) = dt {
+        dt = value;
+    }
+    dt
+}
+
+fn peel_dict_values(mut array: &ArrayRef) -> &ArrayRef {
+    while matches!(array.data_type(), DataType::Dictionary(..)) {
+        array = array.as_any_dictionary().values();
+    }
+    array
+}
+
+/// Resolves one cell to its non-dictionary `(values, index)` in `O(1)` memory
+/// without decoding the column; returns `None` when any layer is null.
+fn resolve_cell(mut array: &ArrayRef, mut row: usize) -> Option<(&ArrayRef, usize)> {
+    loop {
+        if cell_is_null(array, row) {
+            return None;
+        }
+        if !matches!(array.data_type(), DataType::Dictionary(..)) {
+            return Some((array, row));
+        }
+        let dict = array.as_any_dictionary();
+        let values = dict.values();
+        let idx = integer_value(dict.keys(), row)
+            .and_then(|k| usize::try_from(k).ok())
+            .filter(|&i| i < values.len())?;
+        array = values;
+        row = idx;
+    }
+}
+
 struct SideColumnViews {
     arrays: Vec<ArrayRef>,
     render: Vec<ArrayRef>,
@@ -107,7 +141,7 @@ struct SideColumnViews {
 }
 
 fn build_side_views(batches: &[RecordBatch], col_idx: usize, has_common: bool) -> SideColumnViews {
-    let dt = batches[0].column(col_idx).data_type();
+    let dt = leaf_type(batches[0].column(col_idx).data_type());
     let suffix = if has_common {
         String::new()
     } else {
@@ -118,14 +152,17 @@ fn build_side_views(batches: &[RecordBatch], col_idx: usize, has_common: bool) -
         }
     };
     let arrays: Vec<ArrayRef> = batches.iter().map(|b| b.column(col_idx).clone()).collect();
-    let render = if !has_common && let DataType::Timestamp(unit, Some(_)) = dt {
-        arrays
-            .iter()
-            .map(|a| strip_timestamp_tz(a, *unit))
-            .collect()
-    } else {
-        arrays.clone()
-    };
+    let render = arrays
+        .iter()
+        .map(|a| {
+            let leaf = peel_dict_values(a);
+            if !has_common && let DataType::Timestamp(unit, Some(_)) = leaf.data_type() {
+                strip_timestamp_tz(leaf, *unit)
+            } else {
+                leaf.clone()
+            }
+        })
+        .collect();
     SideColumnViews {
         arrays,
         render,
@@ -143,10 +180,12 @@ fn plan_resident_columns(
     for (column_rank, &j) in order.iter().enumerate() {
         let left_col = ctx.left_columns.value[j];
         let right_col = ctx.right_columns.value[j];
-        let left_dt = left.batches[0].column(left_col).data_type();
-        let right_dt = right.batches[0].column(right_col).data_type();
+        let raw_left_dt = left.batches[0].column(left_col).data_type();
+        let raw_right_dt = right.batches[0].column(right_col).data_type();
+        let left_dt = leaf_type(raw_left_dt);
+        let right_dt = leaf_type(raw_right_dt);
         let type_change = is_type_change(left_dt, right_dt);
-        let compare = if !type_change && kernel_comparable(left_dt, right_dt) {
+        let compare = if !type_change && kernel_comparable(raw_left_dt, raw_right_dt) {
             ResidentCompare::Direct
         } else {
             ResidentCompare::PerCell
@@ -215,14 +254,12 @@ impl<'a> LazyRenderers<'a> {
     fn render_cell<'b>(
         &mut self,
         is_left: bool,
-        is_null: bool,
-        batch: u32,
-        row: usize,
+        cell: Option<(u32, usize)>,
         buf: &'b mut String,
     ) -> Result<Option<&'b str>, TableDiffError> {
-        if is_null {
+        let Some((batch, row)) = cell else {
             return Ok(None);
-        }
+        };
         let (arrays, suffix) = if is_left {
             (&self.plan.left_render, self.plan.left_suffix.as_str())
         } else {
@@ -258,34 +295,21 @@ fn push_changed_cell(
     plan: &ResidentColumnPlan,
     renderers: &mut LazyRenderers<'_>,
     gidx: usize,
-    pair: RowPair,
-    left_null: bool,
-    right_null: bool,
+    left: Option<(u32, usize)>,
+    right: Option<(u32, usize)>,
     scratch: &mut EmitScratch,
 ) -> Result<(), TableDiffError> {
-    let change = if left_null {
+    let change = if left.is_none() {
         CHANGE_BECAME_NON_NULL
-    } else if right_null {
+    } else if right.is_none() {
         CHANGE_BECAME_NULL
     } else if plan.is_type_change {
         CHANGE_TYPE
     } else {
         CHANGE_VALUE
     };
-    let old_opt = renderers.render_cell(
-        true,
-        left_null,
-        pair.left_batch,
-        pair.left_row as usize,
-        &mut scratch.old_buf,
-    )?;
-    let new_opt = renderers.render_cell(
-        false,
-        right_null,
-        pair.right_batch,
-        pair.right_row as usize,
-        &mut scratch.new_buf,
-    )?;
+    let old_opt = renderers.render_cell(true, left, &mut scratch.old_buf)?;
+    let new_opt = renderers.render_cell(false, right, &mut scratch.new_buf)?;
     check_distinct_renderings(change, old_opt, new_opt, &plan.name)?;
     scratch.gidx.push(gidx as u32);
     scratch.crank.push(plan.column_rank as u32);
@@ -314,13 +338,16 @@ where
         && plan.right_arrays.iter().all(|a| a.null_count() == 0);
     if no_nulls {
         for (i, &p) in slice.pairs.iter().enumerate() {
-            if !values_equal(
-                p.left_batch as usize,
-                p.left_row as usize,
-                p.right_batch as usize,
-                p.right_row as usize,
-            ) {
-                push_changed_cell(plan, &mut renderers, slice.lo + i, p, false, false, scratch)?;
+            let (lr, rr) = (p.left_row as usize, p.right_row as usize);
+            if !values_equal(p.left_batch as usize, lr, p.right_batch as usize, rr) {
+                push_changed_cell(
+                    plan,
+                    &mut renderers,
+                    slice.lo + i,
+                    Some((p.left_batch, lr)),
+                    Some((p.right_batch, rr)),
+                    scratch,
+                )?;
             }
         }
         return Ok(());
@@ -333,7 +360,14 @@ where
         if (ln && rn) || (!ln && !rn && values_equal(lb, lr, rb, rr)) {
             continue;
         }
-        push_changed_cell(plan, &mut renderers, slice.lo + i, p, ln, rn, scratch)?;
+        push_changed_cell(
+            plan,
+            &mut renderers,
+            slice.lo + i,
+            (!ln).then_some((p.left_batch, lr)),
+            (!rn).then_some((p.right_batch, rr)),
+            scratch,
+        )?;
     }
     Ok(())
 }
@@ -517,23 +551,31 @@ fn emit_per_cell_column(
     let plan = slice.plan;
     let mut renderers = LazyRenderers::new(plan, slice.opts);
     for (i, &p) in slice.pairs.iter().enumerate() {
-        let left_arr = &plan.left_arrays[p.left_batch as usize];
-        let right_arr = &plan.right_arrays[p.right_batch as usize];
-        let lr = p.left_row as usize;
-        let rr = p.right_row as usize;
-        let ln = cell_is_null(left_arr, lr);
-        let rn = cell_is_null(right_arr, rr);
-        if ln && rn {
+        let left = resolve_cell(
+            &plan.left_arrays[p.left_batch as usize],
+            p.left_row as usize,
+        );
+        let right = resolve_cell(
+            &plan.right_arrays[p.right_batch as usize],
+            p.right_row as usize,
+        );
+        if left.is_none() && right.is_none() {
             continue;
         }
-        if !ln
-            && !rn
+        if let (Some((la, li)), Some((ra, ri))) = (left, right)
             && !plan.is_type_change
-            && cell_hash(hasher, left_arr, lr)? == cell_hash(hasher, right_arr, rr)?
+            && cell_hash(hasher, la, li)? == cell_hash(hasher, ra, ri)?
         {
             continue;
         }
-        push_changed_cell(plan, &mut renderers, slice.lo + i, p, ln, rn, scratch)?;
+        push_changed_cell(
+            plan,
+            &mut renderers,
+            slice.lo + i,
+            left.map(|(_, idx)| (p.left_batch, idx)),
+            right.map(|(_, idx)| (p.right_batch, idx)),
+            scratch,
+        )?;
     }
     Ok(())
 }
@@ -1172,5 +1214,90 @@ mod tests {
             assert_eq!(res.summary().cells_changed, 1);
         }
         crate::row_diff::set_min_parallel_rows_override(None);
+    }
+
+    #[test]
+    fn resident_dictionary_values_with_nulls_tz_float_and_multi_batch_match_sequential() {
+        let dict_str = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let dict_f32 = DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Float32));
+        let us = arrow_schema::TimeUnit::Microsecond;
+        let dict_tz = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Timestamp(us, Some("UTC".into()))),
+        );
+        let l_sch = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", dict_str.clone(), true),
+            Field::new("f", dict_f32.clone(), true),
+            Field::new("t", dict_tz.clone(), true),
+        ]));
+        let r_sch = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("t", DataType::Timestamp(us, None), true),
+        ]));
+        let cast = |arr: ArrayRef, dt: &DataType| arrow_cast::cast(&arr, dt).unwrap();
+        let make_l = |ids: &[i64], s: &[Option<&str>], f: &[Option<f32>], t: &[Option<i64>]| {
+            RecordBatch::try_new(
+                l_sch.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids.to_vec())),
+                    cast(Arc::new(StringArray::from(s.to_vec())), &dict_str),
+                    cast(
+                        Arc::new(PrimitiveArray::<Float32Type>::from(f.to_vec())),
+                        &dict_f32,
+                    ),
+                    cast(
+                        Arc::new(
+                            PrimitiveArray::<TimestampMicrosecondType>::from(t.to_vec())
+                                .with_timezone("UTC"),
+                        ),
+                        &dict_tz,
+                    ),
+                ],
+            )
+            .unwrap()
+        };
+        let l_b1 = make_l(
+            &[1, 2],
+            &[Some("a"), None],
+            &[Some(0.5), Some(1.5)],
+            &[Some(10), Some(20)],
+        );
+        let l_b2 = make_l(&[3], &[Some("z")], &[Some(2.5)], &[Some(30)]);
+        let r_batch = RecordBatch::try_new(
+            r_sch.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("q")])),
+                Arc::new(PrimitiveArray::<Float64Type>::from(vec![
+                    Some(0.5),
+                    Some(2.5),
+                    Some(2.5),
+                ])),
+                Arc::new(PrimitiveArray::<TimestampMicrosecondType>::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                ])),
+            ],
+        )
+        .unwrap();
+        let left = MemoryInput::new(l_sch, vec![l_b1, l_b2]);
+        let right = MemoryInput::new(r_sch, vec![r_batch]);
+        let opts_seq = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let opts_par = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        crate::row_diff::set_min_parallel_rows_override(Some(0));
+        let res_before = cell_resident_passes();
+        let seq = diff_tables(&left, &right, &opts_seq).unwrap();
+        let par = diff_tables(&left, &right, &opts_par).unwrap();
+        crate::row_diff::set_min_parallel_rows_override(None);
+        assert_eq!(cell_resident_passes(), res_before + 1);
+        assert_eq!(par.cells_changed(), seq.cells_changed());
     }
 }
