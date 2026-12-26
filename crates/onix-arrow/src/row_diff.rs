@@ -4127,9 +4127,25 @@ pub(crate) fn diff_rows(
     {
         return Ok(diff);
     }
+    diff_rows_non_resident(left, right, &config, &member_ctx, &mut cell_ctx)
+}
+
+fn diff_rows_non_resident(
+    left: &impl TableInput,
+    right: &impl TableInput,
+    config: &HashConfig<'_>,
+    member_ctx: &MemberPass<'_>,
+    cell_ctx: &mut CellDiff<'_>,
+) -> Result<RowDiff, TableDiffError> {
     let (null_keys, mut classified, how) = pass!(
         "hash and classify",
-        hash_and_classify(left, right, &left_columns, &right_columns, &config)?
+        hash_and_classify(
+            left,
+            right,
+            member_ctx.left_columns,
+            member_ctx.right_columns,
+            config
+        )?
     );
     let null_key_count = null_keys.len();
     let changed_set: HashSet<u128> = std::mem::take(&mut classified.changed)
@@ -4139,20 +4155,20 @@ pub(crate) fn diff_rows(
         Hashed::Sequential => {
             let (rows_removed, rows_added, duplicate_keys) = pass!(
                 "materialize",
-                materialize_row_members(left, right, &member_ctx, &classified)?
+                materialize_row_members(left, right, member_ctx, &classified)?
             );
             let cells_changed = pass!(
                 "cell (sequential)",
-                diff_cells(left, right, &cell_ctx, &changed_set)?
+                diff_cells(left, right, cell_ctx, &changed_set)?
             );
             [rows_removed, rows_added, duplicate_keys, cells_changed]
         }
         Hashed::Parallel(right_capture) => {
-            cell_ctx.threads = threads;
+            cell_ctx.threads = config.threads;
             diff_members_parallel(
                 (left, right),
-                &member_ctx,
-                &cell_ctx,
+                member_ctx,
+                cell_ctx,
                 &classified,
                 &changed_set,
                 right_capture,
