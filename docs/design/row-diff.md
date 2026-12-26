@@ -77,8 +77,10 @@ different variant; otherwise `value_changed`. A lossless type change
 a decimal-scale change) hashes equal and reports nothing unless the
 value itself also differs.
 
-`old_value`/`new_value` are a canonical string rendering through
-`arrow_cast::display`, null for a null cell: floats of differing width
+`old_value`/`new_value` are a canonical string rendering matching
+`arrow_cast::display` (direct typed accessors for strings, booleans,
+and integers, `write_duration` for durations, and `ArrayFormatter` for
+the remaining types), null for a null cell: floats of differing width
 render as `Float64` (an `f32` `0.1` shows as `0.10000000149011612`
 against an `f64` `0.1`), integers in their own width, an aware
 timestamp renders its UTC instant with its zone appended, a decimal

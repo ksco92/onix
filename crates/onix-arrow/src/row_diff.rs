@@ -2158,9 +2158,6 @@ impl<'a> SideRenderer<'a> {
     }
 
     pub(crate) fn render(&self, row: usize, column: &str) -> Result<String, TableDiffError> {
-        if let Some(s) = self.direct_str(row) {
-            return Ok(s.to_owned());
-        }
         let mut out = String::new();
         self.render_into(row, column, &mut out)?;
         Ok(out)
@@ -3880,15 +3877,14 @@ fn render_key_range(
     let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
     let mut buf = String::new();
     for row in range {
-        if cell_is_null(decoded_column, row) {
-            builder.append_null();
-        } else if let Some(s) = renderer.direct_str(row) {
-            builder.append_value(s);
-        } else {
-            buf.clear();
-            renderer.render_into(row, column_name, &mut buf)?;
-            builder.append_value(&buf);
-        }
+        builder.append_option(render_side(
+            cell_is_null(decoded_column, row),
+            &renderer,
+            row,
+            column_name,
+            "",
+            &mut buf,
+        )?);
     }
     Ok(Arc::new(builder.finish()))
 }
