@@ -105,9 +105,6 @@ fn side_is_large(batches: &[RecordBatch]) -> bool {
     let mut rows = 0usize;
     let mut bytes = 0usize;
     for batch in batches {
-        if rows >= max_rows || bytes >= MAX_PEEK_BYTES {
-            return true;
-        }
         rows = rows.saturating_add(batch.num_rows());
         bytes = bytes.saturating_add(batch.get_array_memory_size());
     }
@@ -711,9 +708,7 @@ fn prepare_side_column(
     for batch in batches {
         let d = decoded(batch.column(col_idx))?;
         let (r, s) = prepare_render(&d, common)?;
-        if suffix.is_empty() && !s.is_empty() {
-            suffix = s;
-        }
+        suffix = s;
         dec.push(d);
         render.push(r);
     }
@@ -1758,5 +1753,123 @@ mod tests {
             assert_eq!(res.rows_removed(), seq.rows_removed());
         }
         crate::row_diff::set_min_parallel_rows_override(None);
+    }
+
+    #[test]
+    fn resident_per_cell_and_type_change_match_sequential() {
+        let l_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("widened", DataType::Int32, true),
+            Field::new("changed_ty", DataType::Int64, true),
+        ]));
+        let r_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("widened", DataType::Int64, true),
+            Field::new("changed_ty", DataType::Utf8, true),
+        ]));
+        let l_batch = RecordBatch::try_new(
+            l_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(PrimitiveArray::<Int32Type>::from(vec![
+                    None,
+                    None,
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    None,
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                ])),
+            ],
+        )
+        .unwrap();
+        let r_batch = RecordBatch::try_new(
+            r_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(1),
+                    None,
+                    Some(20),
+                    Some(99),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("a"),
+                    None,
+                    Some("20"),
+                    Some("30"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let left = MemoryInput::new(l_schema, vec![l_batch]);
+        let right = MemoryInput::new(r_schema, vec![r_batch]);
+        crate::row_diff::set_min_parallel_rows_override(Some(0));
+        let opts_seq = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let opts_par = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        let seq = diff_tables(&left, &right, &opts_seq).unwrap();
+        let res = diff_tables(&left, &right, &opts_par).unwrap();
+        crate::row_diff::set_min_parallel_rows_override(None);
+        assert_eq!(res.cells_changed(), seq.cells_changed());
+    }
+
+    #[test]
+    fn resident_one_large_side_and_index_bits() {
+        let small_sch = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let small = MemoryInput::new(
+            small_sch.clone(),
+            vec![
+                RecordBatch::try_new(small_sch.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+                    .unwrap(),
+            ],
+        );
+        let big = MemoryInput::new(
+            small_sch.clone(),
+            vec![
+                RecordBatch::try_new(
+                    small_sch,
+                    vec![Arc::new(Int64Array::from((0..20i64).collect::<Vec<_>>()))],
+                )
+                .unwrap(),
+            ],
+        );
+        let opts_par = TableDiffOptions::new(vec!["id".to_string()])
+            .with_threads(NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        crate::row_diff::set_min_parallel_rows_override(Some(10));
+        let before = cell_resident_passes();
+        let _ = diff_tables(&small, &big, &opts_par).unwrap();
+        assert!(cell_resident_passes() > before);
+        crate::row_diff::set_min_parallel_rows_override(None);
+
+        let parts = vec![
+            (0..5u64)
+                .map(|i| super::IndexedRow {
+                    key_hash: u128::from(i),
+                    row_hash: 0,
+                    at: i,
+                })
+                .collect(),
+            (0..512u64)
+                .map(|i| super::IndexedRow {
+                    key_hash: u128::from(i),
+                    row_hash: 0,
+                    at: i,
+                })
+                .collect(),
+        ];
+        let index = super::ResidentKeyIndex::build(parts).unwrap();
+        assert_eq!(index.bits, vec![0, 6]);
     }
 }
