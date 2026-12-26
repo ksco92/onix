@@ -36,9 +36,9 @@ skips the temporary spill files and left re-read: hashing records flat
 resident batches (resolving dictionary cells in `O(1)` without decoding
 full columns) before feeding `cell_reorder::reorder_output`. Streaming
 and spooled inputs remain on the partitioned spill path so out-of-core
-diffs stay memory bounded. Every partitioning is by key hash and every reduction is
-order-independent or restored to batch order, so parallel output is
-byte-identical to the single-threaded path.
+diffs stay memory bounded. Every partitioning is by key hash and every
+reduction is order-independent or restored to batch order, so parallel
+output is byte-identical to the single-threaded path.
 
 ## Hashing
 

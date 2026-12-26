@@ -209,7 +209,7 @@ struct RowRanks {
     has_ties: bool,
 }
 
-// `num_rows` fits `u32`, checked in `diff_members_parallel`.
+// `num_rows` fits `u32`, checked in `diff_members_parallel` and `diff_cells_resident`.
 #[allow(clippy::cast_possible_truncation)]
 fn compute_row_ranks(key_renders: &[ArrayRef], num_rows: usize, threads: usize) -> RowRanks {
     let mut row_order: Vec<u32> = (0..num_rows as u32).collect();

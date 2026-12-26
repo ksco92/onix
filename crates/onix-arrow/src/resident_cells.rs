@@ -22,7 +22,7 @@ use arrow_cast::display::FormatOptions;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 
 use crate::cell_reorder::{CellColumnBuilders, CellColumns, Reorder, WorkerCells, reorder_output};
-use crate::error::TableDiffError;
+use crate::error::{Side, TableDiffError};
 use crate::resident::{SideLayout, take_resident_rows};
 use crate::row_diff::{
     CHANGE_BECAME_NON_NULL, CHANGE_BECAME_NULL, CHANGE_TYPE, CHANGE_VALUE, CellDiff,
@@ -253,17 +253,16 @@ impl<'a> LazyRenderers<'a> {
 
     fn render_cell<'b>(
         &mut self,
-        is_left: bool,
+        side: Side,
         cell: Option<(u32, usize)>,
         buf: &'b mut String,
     ) -> Result<Option<&'b str>, TableDiffError> {
         let Some((batch, row)) = cell else {
             return Ok(None);
         };
-        let (arrays, suffix) = if is_left {
-            (&self.plan.left_render, self.plan.left_suffix.as_str())
-        } else {
-            (&self.plan.right_render, self.plan.right_suffix.as_str())
+        let (arrays, suffix) = match side {
+            Side::Left => (&self.plan.left_render, self.plan.left_suffix.as_str()),
+            Side::Right => (&self.plan.right_render, self.plan.right_suffix.as_str()),
         };
         if let Some(target) = &self.plan.common_render {
             let single = arrays[batch as usize].slice(row, 1);
@@ -271,10 +270,9 @@ impl<'a> LazyRenderers<'a> {
             let renderer = SideRenderer::new(&cast, self.opts)?;
             return render_side(false, &renderer, 0, &self.plan.name, suffix, buf);
         }
-        let slot = if is_left {
-            &mut self.left
-        } else {
-            &mut self.right
+        let slot = match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
         };
         let renderer = if let Some((cached, _)) = slot
             && *cached == batch
@@ -292,13 +290,13 @@ impl<'a> LazyRenderers<'a> {
 // `gidx` fits `u32` (checked in `diff_cells_resident`); `column_rank` indexes schema columns.
 #[allow(clippy::cast_possible_truncation)]
 fn push_changed_cell(
-    plan: &ResidentColumnPlan,
     renderers: &mut LazyRenderers<'_>,
     gidx: usize,
     left: Option<(u32, usize)>,
     right: Option<(u32, usize)>,
     scratch: &mut EmitScratch,
 ) -> Result<(), TableDiffError> {
+    let plan = renderers.plan;
     let change = if left.is_none() {
         CHANGE_BECAME_NON_NULL
     } else if right.is_none() {
@@ -308,8 +306,8 @@ fn push_changed_cell(
     } else {
         CHANGE_VALUE
     };
-    let old_opt = renderers.render_cell(true, left, &mut scratch.old_buf)?;
-    let new_opt = renderers.render_cell(false, right, &mut scratch.new_buf)?;
+    let old_opt = renderers.render_cell(Side::Left, left, &mut scratch.old_buf)?;
+    let new_opt = renderers.render_cell(Side::Right, right, &mut scratch.new_buf)?;
     check_distinct_renderings(change, old_opt, new_opt, &plan.name)?;
     scratch.gidx.push(gidx as u32);
     scratch.crank.push(plan.column_rank as u32);
@@ -341,7 +339,6 @@ where
             let (lr, rr) = (p.left_row as usize, p.right_row as usize);
             if !values_equal(p.left_batch as usize, lr, p.right_batch as usize, rr) {
                 push_changed_cell(
-                    plan,
                     &mut renderers,
                     slice.lo + i,
                     Some((p.left_batch, lr)),
@@ -361,7 +358,6 @@ where
             continue;
         }
         push_changed_cell(
-            plan,
             &mut renderers,
             slice.lo + i,
             (!ln).then_some((p.left_batch, lr)),
@@ -569,7 +565,6 @@ fn emit_per_cell_column(
             continue;
         }
         push_changed_cell(
-            plan,
             &mut renderers,
             slice.lo + i,
             left.map(|(_, idx)| (p.left_batch, idx)),

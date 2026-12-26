@@ -236,42 +236,31 @@ fn hash_side_chunks<S>(
     let workers = config.threads.min(chunks.len()).max(1);
     let nulls_out = Mutex::new(HashSet::new());
 
+    let worker = || -> Result<(), TableDiffError> {
+        let mut state = init_state();
+        let mut local_nulls = HashSet::new();
+        while let Some((at, batch)) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let pairs = hash_batch_row_pairs(
+                batch,
+                columns,
+                config.key_names,
+                config.value_names,
+                config.hasher,
+            )?;
+            local_nulls.extend(pairs.iter().filter(|p| p.2).map(|p| p.0));
+            on_batch(&mut state, *at, &pairs);
+        }
+        on_finish(state);
+        if !local_nulls.is_empty() {
+            nulls_out
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(local_nulls);
+        }
+        Ok(())
+    };
     std::thread::scope(|scope| {
-        let handles = (0..workers)
-            .map(|_| {
-                scope.spawn(|| -> Result<(), TableDiffError> {
-                    let mut state = init_state();
-                    let mut local_nulls = HashSet::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((at, batch)) = chunks.get(idx) else {
-                            break;
-                        };
-                        let pairs = hash_batch_row_pairs(
-                            batch,
-                            columns,
-                            config.key_names,
-                            config.value_names,
-                            config.hasher,
-                        )?;
-                        for &(key_hash, _, key_is_null) in &pairs {
-                            if key_is_null {
-                                local_nulls.insert(key_hash);
-                            }
-                        }
-                        on_batch(&mut state, *at, &pairs);
-                    }
-                    on_finish(state);
-                    if !local_nulls.is_empty() {
-                        nulls_out
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .extend(local_nulls);
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
+        let handles = (0..workers).map(|_| scope.spawn(worker)).collect();
         join_results(handles)
     })?;
 
@@ -588,9 +577,9 @@ fn build_resident_duplicates(
     RecordBatch::try_new(member.dup_schema.clone(), columns).map_err(|e| read_error(&e))
 }
 
-/// Runs the zero-spill parallel row diff when both inputs are large, uniform,
-/// and resident in memory; returns `Ok(None)` to let the caller take the
-/// sequential or streaming spill path.
+/// Runs the zero-spill parallel row diff when both inputs are uniform and
+/// resident in memory and at least one reaches the parallel size gate; returns
+/// `Ok(None)` to let the caller take the sequential or streaming spill path.
 pub(crate) fn try_diff_rows_resident(
     left: &impl TableInput,
     right: &impl TableInput,
@@ -736,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_one_large_side_dictionary_fallback_and_index_bits() {
+    fn resident_one_large_side_dictionary_and_index_bits() {
         let small_sch = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let small = MemoryInput::new(
             small_sch.clone(),
