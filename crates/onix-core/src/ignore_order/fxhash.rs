@@ -18,16 +18,18 @@ pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxH
 /// No default-path (`ignore_order=false`) table uses `FxHash`: `node_table`,
 /// `member_content`, and `tuple_ids` in `IgnoreOrderMemo` are `BTreeMap`s with no
 /// `Hash` derive (`O(log n)` worst case; `MemberContent::UnhashableDict` walks its
-/// `ItemKey` tree per probe), and `is_below_threshold_to_diff_deeper` merges sorted
-/// `str` keys without a table (`BTreeMap`/`BTreeSet` for non-`str` keys). Bound
-/// untrusted input against `O(N²)` pairing regardless.
+/// `ItemKey` tree per probe; `PyHashKey` compares element bytes with nested tuples
+/// as one id), and `is_below_threshold_to_diff_deeper` merges sorted `str` keys
+/// without a table (`BTreeMap`/`BTreeSet` for non-`str` keys). Bound untrusted
+/// input against `O(N²)` pairing regardless.
 ///
-/// Float keys (`ScalarItemKey`, `ScalarKey`, `DistNode`) and `NodePtr` mix bits via
-/// [`mix_float_bits`](crate::lcs::mix_float_bits) (every `NaN` in `ScalarItemKey`
-/// folds to one key). `BigInt` leaves cost `O(digits)` per lookup (including in
-/// `tuple_ids`); `ItemKeyNode::Object` hashes class name plus interned attributes
-/// (distinct classes sharing `__name__` share a bucket); `ItemKeyNode::Opaque`
-/// compares one identity string.
+/// `ItemKeyNode`/`DistNode` intern one level (`O(arity)` per miss, `O(1)` via ids
+/// and `NodePtr` in `node_cache`); floats and `NodePtr` mix via
+/// [`mix_float_bits`](crate::lcs::mix_float_bits) (`NaN` folds in `ScalarItemKey`).
+/// `BigInt` leaves cost `O(digits)` per lookup (including in `tuple_ids`);
+/// `ItemKeyNode::Object` hashes class name plus interned attributes (distinct
+/// classes sharing `__name__` share a bucket); `ItemKeyNode::Opaque` compares one
+/// identity string.
 #[derive(Default)]
 pub(crate) struct FxHasher {
     pub(crate) hash: u64,
