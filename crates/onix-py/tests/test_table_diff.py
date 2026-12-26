@@ -287,12 +287,8 @@ def test_resident_inputs_bypass_spool_while_one_shot_streams_spool(tmp_path: obj
             names=["id", "v"],
         )
         # ArrowTable produced by an earlier diff_tables call also stays resident.
-        arrow_left = diff_tables(
-            pa.schema(left_pa.schema).empty_table(), left_pa, key=["id"]
-        ).rows_added()
-        arrow_right = diff_tables(
-            pa.schema(right_pa.schema).empty_table(), right_pa, key=["id"]
-        ).rows_added()
+        arrow_left = diff_tables(left_pa.schema.empty_table(), left_pa, key=["id"]).rows_added()
+        arrow_right = diff_tables(right_pa.schema.empty_table(), right_pa, key=["id"]).rows_added()
 
         resident_pairs = [
             ("pa.Table", left_pa, right_pa),

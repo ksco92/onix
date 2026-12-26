@@ -1423,6 +1423,35 @@ where
     outcome
 }
 
+fn feed_key_hashed_batches<T>(
+    mut reader: Box<dyn RecordBatchReader + Send>,
+    stop: &AtomicBool,
+    fwd_tx: &std::sync::mpsc::SyncSender<(usize, RecordBatch)>,
+    back_tx: &std::sync::mpsc::SyncSender<Result<OrderedPayload<T>, TableDiffError>>,
+) {
+    let mut idx = 0usize;
+    while let Some(batch) = accum!("spool decode (reader.next)", reader.next()) {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(e) => {
+                let _ = back_tx.send(Err(read_error(&e)));
+                break;
+            }
+        };
+        let sent = for_each_chunk(batch, |chunk| {
+            let current = idx;
+            idx += 1;
+            fwd_tx.send((current, chunk))
+        });
+        if sent.is_err() {
+            break;
+        }
+    }
+}
+
 /// The parallel counterpart of [`for_each_batch_with_key_hashes`]: a reader thread
 /// feeds `threads` workers over bounded channels, and `visit` runs on this thread
 /// in batch order. An error or worker panic stops the scan and drains the channels.
@@ -1453,35 +1482,7 @@ where
         let reader_handle = {
             let stop = Arc::clone(&stop);
             let back_tx = back_tx.clone();
-            scope.spawn(move || {
-                let mut reader = reader;
-                let mut idx = 0usize;
-                // The reader thread decodes the spool serially while the workers
-                // hash in parallel, so the decode wall is the re-read cost.
-                loop {
-                    let Some(batch) = accum!("spool decode (reader.next)", reader.next()) else {
-                        break;
-                    };
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let batch = match batch {
-                        Ok(batch) => batch,
-                        Err(e) => {
-                            let _ = back_tx.send(Err(read_error(&e)));
-                            break;
-                        }
-                    };
-                    let sent = for_each_chunk(batch, |chunk| {
-                        let current = idx;
-                        idx += 1;
-                        fwd_tx.send((current, chunk))
-                    });
-                    if sent.is_err() {
-                        break;
-                    }
-                }
-            })
+            scope.spawn(move || feed_key_hashed_batches(reader, &stop, &fwd_tx, &back_tx))
         };
 
         let mut worker_handles = Vec::with_capacity(threads);
@@ -1851,8 +1852,9 @@ fn dup_key_batch(
 }
 
 /// Compacts `Utf8View` and `BinaryView` variadic buffers recursively, returning
-/// `None` when `array` contains no view buffers. Recurses once per nesting
-/// level, which the schema check bounds at [`crate::MAX_NESTING_DEPTH`].
+/// `None` when `array` has no `Utf8View` or `BinaryView` type (self or
+/// descendant). Recurses once per nesting level, which the schema check bounds
+/// at [`crate::MAX_NESTING_DEPTH`].
 fn compact_view_array(array: &ArrayRef) -> Result<Option<ArrayRef>, TableDiffError> {
     match array.data_type() {
         DataType::Utf8View => Ok(Some(Arc::new(array.as_string_view().gc()) as ArrayRef)),
@@ -1883,15 +1885,9 @@ fn compact_view_array(array: &ArrayRef) -> Result<Option<ArrayRef>, TableDiffErr
     }
 }
 
-/// Compacts `Utf8View` and `BinaryView` variadic buffers (including inside
-/// nested containers) so output IPC bytes are independent of input batch
-/// chunking and drop unreferenced source bytes.
-fn compact_view_columns(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
-    map_batch_columns(batch, compact_view_array)
-}
-
-/// Concatenates batches into one, or returns an empty batch of `schema` when
-/// there are none.
+/// Concatenates batches into one (compacting any `Utf8View`/`BinaryView`
+/// variadic buffers so output IPC bytes are independent of input chunking), or
+/// returns an empty batch of `schema` when there are none.
 fn concat_or_empty(
     schema: &SchemaRef,
     batches: &[RecordBatch],
@@ -1901,7 +1897,7 @@ fn concat_or_empty(
     }
     let batch =
         arrow_select::concat::concat_batches(schema, batches).map_err(|e| read_error(&e))?;
-    compact_view_columns(batch)
+    map_batch_columns(batch, compact_view_array)
 }
 
 /// The output schema of the duplicate-key report: each key column (decoded to
@@ -8466,24 +8462,20 @@ mod fused_tests {
             Field::new("st", DataType::Struct(struct_fields.clone()), false),
             Field::new("ls", DataType::List(list_field.clone()), false),
         ]));
-        let make_input = |ids: Vec<i64>, vals: Vec<i64>, tag: &str| {
-            let sv: StringViewArray = (0..n)
-                .map(|i| Some(format!("{tag}-sv-{i:08}-payload")))
-                .collect();
+        let make_input = |ids: Vec<i64>, vals: Vec<i64>| {
+            let sv: StringViewArray = (0..n).map(|i| Some(format!("sv-{i:08}-payload"))).collect();
             let bv: arrow_array::BinaryViewArray = (0..n)
-                .map(|i| Some(format!("{tag}-bv-{i:08}-payload").into_bytes()))
+                .map(|i| Some(format!("bv-{i:08}-payload").into_bytes()))
                 .collect();
-            let st_inner: StringViewArray = (0..n)
-                .map(|i| Some(format!("{tag}-st-{i:08}-payload")))
-                .collect();
+            let st_inner: StringViewArray =
+                (0..n).map(|i| Some(format!("st-{i:08}-payload"))).collect();
             let st = arrow_array::StructArray::new(
                 struct_fields.clone(),
                 vec![Arc::new(st_inner) as ArrayRef],
                 None,
             );
-            let ls_values: StringViewArray = (0..n)
-                .map(|i| Some(format!("{tag}-ls-{i:08}-payload")))
-                .collect();
+            let ls_values: StringViewArray =
+                (0..n).map(|i| Some(format!("ls-{i:08}-payload"))).collect();
             let offsets = arrow_buffer::OffsetBuffer::new(
                 (0..=n).map(|i| i32::try_from(i).unwrap()).collect(),
             );
@@ -8507,8 +8499,8 @@ mod fused_tests {
             .unwrap();
             MemoryInput::new(schema.clone(), vec![batch])
         };
-        let left = make_input(left_ids, left_vals, "same");
-        let right = make_input(right_ids, right_vals, "same");
+        let left = make_input(left_ids, left_vals);
+        let right = make_input(right_ids, right_vals);
 
         let sequential = super::diff_rows(
             &left,
