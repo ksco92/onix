@@ -523,17 +523,17 @@ def _member_ipc(diff: object, member: str) -> bytes:
 
 
 def test_thread_count_does_not_change_the_result(tmp_path: Path) -> None:
-    """The narrow diff is byte-identical single-threaded, at 2, 18, and the
+    """The narrow diff is byte-identical single-threaded, at 2, 4, 18, and the
     default: same Arrow batches, same summary, same to_json(). At 60,000 rows
-    both sides clear the 50,000-row size gate, so threads 2/18/default take the
-    parallel, spilled, partitioned cell pass while threads=1 stays sequential."""
+    both sides clear the 50,000-row size gate, so threads 2/4/18/default take
+    the parallel resident cell pass while threads=1 stays sequential."""
     fixture_dir = tmp_path / "fixture"
     generate(60_000, 4242, fixture_dir)
     left = pq.read_table(fixture_dir / "a.parquet")
     right = pq.read_table(fixture_dir / "b.parquet")
 
     single = diff_tables(left, right, key=["id"], threads=1)
-    for threads in (2, 18, None):
+    for threads in (2, 4, 18, None):
         other = diff_tables(left, right, key=["id"], threads=threads)
         assert other.summary() == single.summary(), f"summary at threads={threads}"
         assert other.to_json() == single.to_json(), f"to_json at threads={threads}"
@@ -546,8 +546,8 @@ def test_thread_count_does_not_change_the_result(tmp_path: Path) -> None:
 )
 def test_wide_fixture_thread_count_does_not_change_the_result(tmp_path: Path) -> None:
     """The wide fixture (one column per scalar type the cell pass renders) is
-    byte-identical across threads 1/2/18/default, exercising every renderer on
-    the spilled, partitioned cell path. Its ts-cast makes nearly every row
+    byte-identical across threads 1/2/4/18/default, exercising every renderer
+    on the parallel resident cell path. Its ts-cast makes nearly every row
     change, so its cells_changed exceeds to_json()'s row cap; the four Arrow
     streams and the summary are compared instead."""
     fixture_dir = tmp_path / "fixture"
@@ -556,7 +556,7 @@ def test_wide_fixture_thread_count_does_not_change_the_result(tmp_path: Path) ->
     right = pq.read_table(fixture_dir / "b.parquet")
 
     single = diff_tables(left, right, key=["id"], threads=1)
-    for threads in (2, 18, None):
+    for threads in (2, 4, 18, None):
         other = diff_tables(left, right, key=["id"], threads=threads)
         assert other.summary() == single.summary(), f"summary at threads={threads}"
 
@@ -584,15 +584,22 @@ def _member_value_digest(diff: object) -> str:
 
 
 def test_cells_changed_order_matches_the_0_10_0_golden(tmp_path: Path) -> None:
-    """The streaming cell pass reproduces 0.10.0's output byte-for-byte: the
-    four members' record order and content on a fixed seeded 60,000-row shape
-    match the 0.10.0 digest."""
+    """Both the resident and streaming parallel cell passes reproduce 0.10.0's
+    output byte-for-byte: the four members' record order and content on a fixed
+    seeded 60,000-row shape match the 0.10.0 digest."""
     fixture_dir = tmp_path / "fixture"
     generate(60_000, 20260906, fixture_dir)
     left = pq.read_table(fixture_dir / "a.parquet")
     right = pq.read_table(fixture_dir / "b.parquet")
     diff = diff_tables(left, right, key=["id"], threads=18)
     assert _member_value_digest(diff) == _GOLDEN_0_10_0_60K
+    stream_diff = diff_tables(
+        pa.RecordBatchReader.from_batches(left.schema, left.to_batches()),
+        pa.RecordBatchReader.from_batches(right.schema, right.to_batches()),
+        key=["id"],
+        threads=18,
+    )
+    assert _member_value_digest(stream_diff) == _GOLDEN_0_10_0_60K
 
 
 def _stack(base: pa.Table, copies: int) -> pa.Table:
@@ -612,9 +619,11 @@ def _stack(base: pa.Table, copies: int) -> pa.Table:
 @pytest.mark.parametrize("threads", [2, 18, None])
 def test_thread_invariance_boundary_shapes(threads: int | None) -> None:
     """Boundary shapes diff byte-identically at threads=1 (sequential) and at
-    2/18/default (streaming): every cell changed, asymmetric sides, one changed
-    row in the last batch, and duplicate keys straddling batches. Each shape is
-    stacked past the 50,000-row gate so the parallel cell path runs."""
+    2/18/default (resident parallel; streaming parity is covered by
+    test_one_shot_streams_match_in_memory_tables): every cell changed,
+    asymmetric sides, one changed row in the last batch, and duplicate keys
+    straddling batches. Each shape is stacked past the 50,000-row gate so the
+    parallel cell path runs."""
     unit = pa.table(
         {
             "id": pa.array([1, 2, 3, 4, 4, 5], pa.int64()),

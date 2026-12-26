@@ -674,7 +674,7 @@ mod tests {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
 
-    use super::{IndexedRow, ResidentKeyIndex, SideLayout};
+    use super::{IndexedRow, ResidentKeyIndex, SideLayout, record_absent_rows};
     use crate::resident_cells::cell_resident_passes;
     use crate::{MemoryInput, TableDiffOptions, diff_tables};
 
@@ -796,6 +796,12 @@ mod tests {
         ];
         let index = ResidentKeyIndex::build(parts).unwrap();
         assert_eq!(index.bits, vec![0, 6]);
+
+        let absent = std::sync::Mutex::new(std::collections::HashMap::new());
+        record_absent_rows(&absent, &[(99, 10), (99, 2), (99, 7)]);
+        let map = absent.into_inner().unwrap();
+        assert_eq!(map[&99].at, 2);
+        assert_eq!(map[&99].count, 3);
     }
 
     #[test]

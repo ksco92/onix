@@ -35,11 +35,17 @@ use crate::row_diff::{
 #[cfg(test)]
 thread_local! {
     static CELL_RESIDENT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CELL_RESIDENT_DIRECT_COLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn cell_resident_passes() -> usize {
     CELL_RESIDENT_PASSES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn cell_resident_direct_cols() -> usize {
+    CELL_RESIDENT_DIRECT_COLS.with(std::cell::Cell::get)
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +191,7 @@ fn plan_resident_columns(
         let left_dt = leaf_type(raw_left_dt);
         let right_dt = leaf_type(raw_right_dt);
         let type_change = is_type_change(left_dt, right_dt);
-        let compare = if !type_change && kernel_comparable(raw_left_dt, raw_right_dt) {
+        let compare = if kernel_comparable(raw_left_dt, raw_right_dt) {
             ResidentCompare::Direct
         } else {
             ResidentCompare::PerCell
@@ -669,6 +675,14 @@ pub(crate) fn diff_cells_resident(
     );
     let order = column_rank_order(ctx.left_schema, ctx.common_values)?;
     let plans = plan_resident_columns(left, right, ctx, &order);
+    #[cfg(test)]
+    {
+        let direct = plans
+            .iter()
+            .filter(|p| matches!(p.compare, ResidentCompare::Direct))
+            .count();
+        CELL_RESIDENT_DIRECT_COLS.with(|count| count.set(count.get() + direct));
+    }
     let pairs: Vec<RowPair> = changed_ats
         .iter()
         .map(|&(la, ra)| {
@@ -724,7 +738,7 @@ mod tests {
     use arrow_buffer::i256;
     use arrow_schema::{DataType, Field, Schema};
 
-    use super::cell_resident_passes;
+    use super::{cell_resident_direct_cols, cell_resident_passes};
     use crate::{MemoryInput, TableDiffOptions, diff_tables};
 
     fn prim<T: ArrowPrimitiveType>(vals: [Option<T::Native>; 4]) -> ArrayRef {
@@ -1203,8 +1217,10 @@ mod tests {
             .unwrap();
         crate::row_diff::set_min_parallel_rows_override(Some(0));
         for (l, r) in [(&single, &split), (&split, &single)] {
+            let direct_before = cell_resident_direct_cols();
             let seq = diff_tables(l, r, &opts_seq).unwrap();
             let res = diff_tables(l, r, &opts_par).unwrap();
+            assert_eq!(cell_resident_direct_cols(), direct_before + 1);
             assert_eq!(res.cells_changed(), seq.cells_changed());
             assert_eq!(res.summary().cells_changed, 1);
         }
@@ -1289,10 +1305,12 @@ mod tests {
             .unwrap();
         crate::row_diff::set_min_parallel_rows_override(Some(0));
         let res_before = cell_resident_passes();
+        let direct_before = cell_resident_direct_cols();
         let seq = diff_tables(&left, &right, &opts_seq).unwrap();
         let par = diff_tables(&left, &right, &opts_par).unwrap();
         crate::row_diff::set_min_parallel_rows_override(None);
         assert_eq!(cell_resident_passes(), res_before + 1);
+        assert_eq!(cell_resident_direct_cols(), direct_before);
         assert_eq!(par.cells_changed(), seq.cells_changed());
     }
 }
