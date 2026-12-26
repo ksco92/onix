@@ -1202,6 +1202,57 @@ fn feed_hash_batches(
     }
 }
 
+fn run_hash_worker(
+    rx: &Mutex<std::sync::mpsc::Receiver<(u64, RecordBatch)>>,
+    columns: &SideColumns,
+    config: &HashConfig<'_>,
+    hook: &BatchHook<'_>,
+    keep_pairs: bool,
+    sink: &SharedSink,
+) -> Result<(), TableDiffError> {
+    let partitions = sink.parts.len();
+    let mut local: Vec<HashPartition> = (0..partitions).map(|_| Vec::new()).collect();
+    let mut local_nulls = HashSet::new();
+    loop {
+        let batch = {
+            let Ok(guard) = rx.lock() else { break };
+            guard.recv()
+        };
+        let Ok((at, batch)) = batch else { break };
+        let pairs = hash_batch_row_pairs(
+            &batch,
+            columns,
+            config.key_names,
+            config.value_names,
+            config.hasher,
+        )?;
+        hook(at, &batch, &pairs)?;
+        for (key_hash, row_hash, key_is_null) in pairs {
+            if key_is_null {
+                local_nulls.insert(key_hash);
+            }
+            if keep_pairs {
+                local[partition_of(key_hash, partitions)].push((key_hash, row_hash));
+            }
+        }
+        for (partition, rows) in local.iter_mut().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let Ok(mut shared) = sink.parts[partition].lock() else {
+                break;
+            };
+            shared.append(rows);
+        }
+    }
+    if !local_nulls.is_empty()
+        && let Ok(mut shared) = sink.null_keys.lock()
+    {
+        shared.extend(local_nulls);
+    }
+    Ok(())
+}
+
 /// Streams one reader across `config.threads` workers into the shared
 /// per-partition buffers, each worker holding at most one batch's rows. Joins
 /// every worker on every exit path, so a panic is [`TableDiffError::WorkerPanicked`].
@@ -1217,9 +1268,6 @@ fn hash_side_parallel(
     #[cfg(test)]
     PARALLEL_HASH_PASSES.with(|count| count.set(count.get() + 1));
     let threads = config.threads;
-    let hasher = config.hasher;
-    let key_names = config.key_names;
-    let value_names = config.value_names;
     let sink = SharedSink {
         parts: (0..partitions).map(|_| Mutex::new(Vec::new())).collect(),
         null_keys: Mutex::new(HashSet::new()),
@@ -1236,43 +1284,9 @@ fn hash_side_parallel(
         for _ in 0..threads {
             let rx = Arc::clone(&rx);
             let sink = &sink;
-            handles.push(scope.spawn(move || -> Result<(), TableDiffError> {
-                let mut local: Vec<HashPartition> = (0..partitions).map(|_| Vec::new()).collect();
-                let mut local_nulls = HashSet::new();
-                loop {
-                    let batch = {
-                        let Ok(guard) = rx.lock() else { break };
-                        guard.recv()
-                    };
-                    let Ok((at, batch)) = batch else { break };
-                    let pairs =
-                        hash_batch_row_pairs(&batch, columns, key_names, value_names, hasher)?;
-                    hook(at, &batch, &pairs)?;
-                    for (key_hash, row_hash, key_is_null) in pairs {
-                        if key_is_null {
-                            local_nulls.insert(key_hash);
-                        }
-                        if keep_pairs {
-                            local[partition_of(key_hash, partitions)].push((key_hash, row_hash));
-                        }
-                    }
-                    for (partition, rows) in local.iter_mut().enumerate() {
-                        if rows.is_empty() {
-                            continue;
-                        }
-                        let Ok(mut shared) = sink.parts[partition].lock() else {
-                            break;
-                        };
-                        shared.append(rows);
-                    }
-                }
-                if !local_nulls.is_empty()
-                    && let Ok(mut shared) = sink.null_keys.lock()
-                {
-                    shared.extend(local_nulls);
-                }
-                Ok(())
-            }));
+            handles.push(
+                scope.spawn(move || run_hash_worker(&rx, columns, config, hook, keep_pairs, sink)),
+            );
         }
         // Only the workers hold the receiver now, so a full stop (every worker
         // gone) lets the send below fail instead of blocking.
@@ -1452,6 +1466,43 @@ fn feed_key_hashed_batches<T>(
     }
 }
 
+fn run_key_hash_worker<T, P>(
+    fwd_rx: &Mutex<std::sync::mpsc::Receiver<(usize, RecordBatch)>>,
+    back_tx: &std::sync::mpsc::SyncSender<Result<OrderedPayload<T>, TableDiffError>>,
+    stop: &AtomicBool,
+    key_columns: &[usize],
+    key_names: &[&str],
+    hasher: &RowHasher,
+    prep: &P,
+) where
+    P: Fn(&RecordBatch, &[u128]) -> Result<T, TableDiffError> + Sync,
+{
+    loop {
+        let msg = {
+            let Ok(guard) = fwd_rx.lock() else { break };
+            guard.recv()
+        };
+        let Ok((idx, batch)) = msg else { break };
+        // Once stopped, drain the forward channel without hashing so the reader
+        // never blocks on a full buffer.
+        if stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let result =
+            hash_batch_keys(&batch, key_columns, key_names, hasher).and_then(|key_hashes| {
+                let prepared = prep(&batch, &key_hashes)?;
+                Ok((idx, batch, key_hashes, prepared))
+            });
+        let failed = result.is_err();
+        if back_tx.send(result).is_err() {
+            break;
+        }
+        if failed {
+            break;
+        }
+    }
+}
+
 /// The parallel counterpart of [`for_each_batch_with_key_hashes`]: a reader thread
 /// feeds `threads` workers over bounded channels, and `visit` runs on this thread
 /// in batch order. An error or worker panic stops the scan and drains the channels.
@@ -1492,30 +1543,15 @@ where
             let stop = Arc::clone(&stop);
             let prep = &prep;
             worker_handles.push(scope.spawn(move || {
-                loop {
-                    let msg = {
-                        let Ok(guard) = fwd_rx.lock() else { break };
-                        guard.recv()
-                    };
-                    let Ok((idx, batch)) = msg else { break };
-                    // Once stopped, drain the forward channel without hashing so
-                    // the reader never blocks on a full buffer.
-                    if stop.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let result = hash_batch_keys(&batch, key_columns, key_names, hasher).and_then(
-                        |key_hashes| {
-                            let prepared = prep(&batch, &key_hashes)?;
-                            Ok((idx, batch, key_hashes, prepared))
-                        },
-                    );
-                    let failed = result.is_err();
-                    // The consumer sets `stop` on the first error, so a worker that keeps going
-                    // after a failed batch only drains.
-                    if back_tx.send(result).is_err() || failed {
-                        break;
-                    }
-                }
+                run_key_hash_worker(
+                    &fwd_rx,
+                    &back_tx,
+                    &stop,
+                    key_columns,
+                    key_names,
+                    hasher,
+                    prep,
+                );
             }));
         }
 
@@ -1624,8 +1660,6 @@ fn map_batch_columns(
     RecordBatch::try_new_with_options(batch.schema(), columns, &options).map_err(|e| read_error(&e))
 }
 
-/// `batch` with each column passed through [`unshared`], whatever its share of
-/// the source.
 fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
     map_batch_columns(batch, unshared)
 }
@@ -8538,14 +8572,12 @@ mod fused_tests {
         assert_eq!(output_bytes(&parallel), output_bytes(&sequential));
     }
 
-    #[test]
-    fn hash_side_parallel_hands_each_batch_its_first_row_position() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let batch = |ids: Vec<i64>| {
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
-        };
-        let prefix = vec![batch(vec![1, 2, 3])];
-        let rest = MemoryInput::new(schema.clone(), vec![batch(vec![4]), batch(vec![5, 6])]);
+    fn seen_batches(
+        schema: SchemaRef,
+        prefix: Vec<RecordBatch>,
+        rest: Vec<RecordBatch>,
+    ) -> Vec<(u64, usize)> {
+        let rest = MemoryInput::new(schema, rest);
         let hasher = super::RowHasher::new().unwrap();
         let columns = super::SideColumns {
             key: vec![0],
@@ -8574,6 +8606,20 @@ mod fused_tests {
         .unwrap();
         let mut seen = seen.into_inner().unwrap();
         seen.sort_unstable();
+        seen
+    }
+
+    #[test]
+    fn hash_side_parallel_hands_each_batch_its_first_row_position() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let batch = |ids: Vec<i64>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
+        };
+        let seen = seen_batches(
+            schema.clone(),
+            vec![batch(vec![1, 2, 3])],
+            vec![batch(vec![4]), batch(vec![5, 6])],
+        );
         assert_eq!(seen, vec![(0, 3), (3, 1), (4, 2)]);
     }
 
@@ -8585,37 +8631,11 @@ mod fused_tests {
             RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
         };
         let chunk = super::PARALLEL_CHUNK_ROWS;
-        let prefix = vec![batch(0), batch(chunk)];
-        let rest_batches = vec![batch(chunk + 1)];
-        let rest = MemoryInput::new(schema, rest_batches);
-        let hasher = super::RowHasher::new().unwrap();
-        let columns = super::SideColumns {
-            key: vec![0],
-            value: Vec::new(),
-        };
-        let config = super::HashConfig {
-            key_names: &["id"],
-            value_names: &[],
-            hasher: &hasher,
-            threads: 2,
-        };
-        let seen = std::sync::Mutex::new(Vec::new());
-        let hook = |at: u64, batch: &RecordBatch, _: &[(u128, u128, bool)]| {
-            seen.lock().unwrap().push((at, batch.num_rows()));
-            Ok(())
-        };
-        super::hash_side_parallel(
-            prefix,
-            rest.open().unwrap(),
-            &columns,
-            &config,
-            2,
-            &hook,
-            true,
-        )
-        .unwrap();
-        let mut seen = seen.into_inner().unwrap();
-        seen.sort_unstable();
+        let seen = seen_batches(
+            schema.clone(),
+            vec![batch(0), batch(chunk)],
+            vec![batch(chunk + 1)],
+        );
         assert_eq!(
             seen,
             vec![
@@ -8715,7 +8735,6 @@ mod fused_tests {
         }
         assert_eq!(ipc_bytes(&[split], &schema), ipc_bytes(&[unsplit], &schema));
 
-        // Non-view arrays and nested containers without view descendants return None.
         let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         assert!(super::compact_view_array(&ints).unwrap().is_none());
         let int_struct: ArrayRef = Arc::new(arrow_array::StructArray::new(
