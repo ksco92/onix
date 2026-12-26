@@ -1,5 +1,6 @@
 //! Columnar cell-pass builders and parallel sort/scatter/interleave output
-//! assembly for the partitioned row diff (`row_diff::diff_cells_streaming`).
+//! assembly shared by both parallel row-diff paths (`row_diff::diff_cells_streaming`
+//! and `resident_cells::diff_cells_resident`).
 
 use std::sync::{Arc, Mutex, PoisonError};
 

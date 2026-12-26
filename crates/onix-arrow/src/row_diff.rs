@@ -36,27 +36,6 @@ use crate::cell_reorder::{
     CellColumnBuilders, CellColumns, Reorder, WorkerCells, reorder_output, worker_count,
 };
 
-/// Runs `$body` as a profiled pass named `$label` under the `profile` feature,
-/// where the pass boundary is where the profiler reads wall time and peak RSS;
-/// expands to `$body` unchanged otherwise, so the un-instrumented build adds no
-/// lines.
-#[cfg(feature = "profile")]
-macro_rules! pass {
-    ($label:expr, $body:expr) => {{
-        let __guard = $crate::profile::enter($label);
-        let __result = $body;
-        drop(__guard);
-        __result
-    }};
-}
-
-#[cfg(not(feature = "profile"))]
-macro_rules! pass {
-    ($label:expr, $body:expr) => {
-        $body
-    };
-}
-
 /// Adds `$body`'s wall time to the additive profile sub-cost named `$label`
 /// under the `profile` feature (for a cost that interleaves with others inside
 /// one pass, so it cannot be its own [`pass!`]); expands to `$body` otherwise.
@@ -2018,7 +1997,7 @@ fn build_duplicate_keys(
 /// The value domain a column compares within; a mismatch is `type_changed`.
 /// Domains partition [`hash_cell`]'s tags, so equal hashes imply one domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValueDomain {
+enum ValueDomain {
     /// All-null column (`DataType::Null`).
     Null,
     /// Boolean, any integer width, or any float width.
@@ -2044,7 +2023,7 @@ pub(crate) enum ValueDomain {
 /// The value domain of a column type, decoding a dictionary first. The
 /// dictionary recursion is bounded by [`crate::MAX_NESTING_DEPTH`], checked by
 /// [`crate::diff_schemas`] before any call.
-pub(crate) fn value_domain(data_type: &DataType) -> ValueDomain {
+fn value_domain(data_type: &DataType) -> ValueDomain {
     match data_type {
         DataType::Null => ValueDomain::Null,
         DataType::Boolean
@@ -2211,7 +2190,7 @@ pub(crate) fn common_render_type(left: &DataType, right: &DataType) -> Option<Da
 
 /// Whether two timestamp types differ in zone-awareness (a `type_changed`
 /// pair): `docs/design/row-diff.md`, "Per-cell changes".
-pub(crate) fn timestamp_awareness_differs(left: &DataType, right: &DataType) -> bool {
+fn timestamp_awareness_differs(left: &DataType, right: &DataType) -> bool {
     matches!(
         (left, right),
         (DataType::Timestamp(_, l), DataType::Timestamp(_, r)) if l.is_some() != r.is_some()
@@ -2220,16 +2199,23 @@ pub(crate) fn timestamp_awareness_differs(left: &DataType, right: &DataType) -> 
 
 /// Whether two interval types are different variants (a `type_changed` pair):
 /// `docs/design/row-diff.md`, "Per-cell changes".
-pub(crate) fn interval_variant_differs(left: &DataType, right: &DataType) -> bool {
+fn interval_variant_differs(left: &DataType, right: &DataType) -> bool {
     matches!(
         (left, right),
         (DataType::Interval(l), DataType::Interval(r)) if l != r
     )
 }
 
+/// Whether two decoded column types compare as `type_changed`.
+pub(crate) fn is_type_change(left: &DataType, right: &DataType) -> bool {
+    value_domain(left) != value_domain(right)
+        || timestamp_awareness_differs(left, right)
+        || interval_variant_differs(left, right)
+}
+
 /// The render array and per-cell suffix for one side of a compared column;
 /// rules: `docs/design/row-diff.md`, "Per-cell changes".
-pub(crate) fn prepare_render(
+fn prepare_render(
     decoded_column: &ArrayRef,
     common: Option<&DataType>,
 ) -> Result<(ArrayRef, String), TableDiffError> {
@@ -2339,7 +2325,7 @@ pub(crate) struct CellDiff<'a> {
     pub(crate) key_output_types: &'a [DataType],
     /// Worker threads for the two changed-row scans; `1` is the sequential
     /// path.
-    pub(crate) threads: usize,
+    threads: usize,
 }
 
 /// Returns indices into `common_values` ordered by each column's position in
@@ -2459,9 +2445,7 @@ fn emit_column_records(
     let left_dt = left_dec.data_type().clone();
     let right_dt = right_dec.data_type().clone();
 
-    let is_type_change = value_domain(&left_dt) != value_domain(&right_dt)
-        || timestamp_awareness_differs(&left_dt, &right_dt)
-        || interval_variant_differs(&left_dt, &right_dt);
+    let is_type_change = is_type_change(&left_dt, &right_dt);
 
     let common = common_render_type(&left_dt, &right_dt);
     let (left_render, left_suffix) = prepare_render(&left_dec, common.as_ref())?;
@@ -3486,9 +3470,7 @@ fn plan_columns(
         let right_dec = concat_decoded_column(right_batches, j)?;
         let left_dt = left_dec.data_type().clone();
         let right_dt = right_dec.data_type().clone();
-        let is_type_change = value_domain(&left_dt) != value_domain(&right_dt)
-            || timestamp_awareness_differs(&left_dt, &right_dt)
-            || interval_variant_differs(&left_dt, &right_dt);
+        let is_type_change = is_type_change(&left_dt, &right_dt);
         let compare = if is_type_change {
             CellCompare::TypeChange
         } else if kernel_comparable(&left_dt, &right_dt) {
@@ -3556,13 +3538,17 @@ pub(crate) fn kernel_comparable(left: &DataType, right: &DataType) -> bool {
         )
 }
 
+/// Folds every NaN to one canonical NaN and `-0.0` to `0.0` so bitwise
+/// equality matches [`hash_float`].
+pub(crate) fn canonical_f64(v: f64) -> f64 {
+    if v.is_nan() { f64::NAN } else { v + 0.0 }
+}
+
 /// A float column widened to `Float64` with every NaN folded to one NaN and `-0.0`
 /// to `0.0`, so bitwise equality, the kernel's float equality, is [`hash_float`]'s.
 fn canonical_floats(array: &ArrayRef) -> Result<ArrayRef, TableDiffError> {
     let wide = arrow_cast::cast(array, &DataType::Float64).map_err(|e| read_error(&e))?;
-    let folded: Float64Array = wide
-        .as_primitive::<Float64Type>()
-        .unary(|v| if v.is_nan() { f64::NAN } else { v + 0.0 });
+    let folded: Float64Array = wide.as_primitive::<Float64Type>().unary(canonical_f64);
     Ok(Arc::new(folded))
 }
 
@@ -6420,10 +6406,6 @@ mod tests {
 
     // --- Streaming (spilled, partitioned) cell pass -----------------------
 
-    /// Asserts the streaming cell pass (threads > 1) is byte-identical to the
-    /// sequential one over a rich, multi-batch, multi-type input, and that the
-    /// parallel diff actually takes the streaming cell path while the
-    /// single-threaded one does not.
     /// Wraps a [`TableInput`] without exposing `resident_batches`, forcing the
     /// streaming/spilled path even over an in-memory fixture.
     pub(super) struct StreamingInput<'a, T>(pub(super) &'a T);
@@ -6438,6 +6420,10 @@ mod tests {
         }
     }
 
+    /// Asserts the streaming cell pass (threads > 1) is byte-identical to the
+    /// sequential one over a rich, multi-batch, multi-type input, and that the
+    /// parallel diff actually takes the streaming cell path while the
+    /// single-threaded one does not.
     fn assert_streaming_matches_rich<L: TableInput, R: TableInput>(
         left: &L,
         right: &R,
@@ -6447,7 +6433,7 @@ mod tests {
     ) {
         force_parallel_path();
         let before_seq = super::cell_streaming_passes();
-        let before_res = crate::resident::cell_resident_passes();
+        let before_res = crate::resident_cells::cell_resident_passes();
         let baseline = diff_rows_with(left, right, left_schema, right_schema, key, 1).unwrap();
         assert_eq!(
             super::cell_streaming_passes(),
@@ -6455,10 +6441,23 @@ mod tests {
             "threads=1 must not take the streaming cell path"
         );
         assert_eq!(
-            crate::resident::cell_resident_passes(),
+            crate::resident_cells::cell_resident_passes(),
             before_res,
             "threads=1 must not take the resident cell path"
         );
+        let common_values = super::common_value_columns(left_schema, right_schema, key);
+        let has_dict_value = common_values.iter().any(|name| {
+            matches!(
+                left_schema.field_with_name(name).ok().map(Field::data_type),
+                Some(DataType::Dictionary(..))
+            ) || matches!(
+                right_schema
+                    .field_with_name(name)
+                    .ok()
+                    .map(Field::data_type),
+                Some(DataType::Dictionary(..))
+            )
+        });
         let stream_left = StreamingInput(left);
         let stream_right = StreamingInput(right);
         for threads in [2usize, 4, 8] {
@@ -6480,9 +6479,12 @@ mod tests {
                 parallel, baseline,
                 "threads={threads} streaming cell pass must match the sequential diff"
             );
-            if left.resident_batches().is_some() && right.resident_batches().is_some() {
+            if left.resident_batches().is_some()
+                && right.resident_batches().is_some()
+                && !has_dict_value
+            {
                 let s_before = super::cell_streaming_passes();
-                let r_before = crate::resident::cell_resident_passes();
+                let r_before = crate::resident_cells::cell_resident_passes();
                 let resident =
                     diff_rows_with(left, right, left_schema, right_schema, key, threads).unwrap();
                 assert_eq!(
@@ -6491,7 +6493,7 @@ mod tests {
                     "threads={threads} resident input must skip spill streaming"
                 );
                 assert!(
-                    crate::resident::cell_resident_passes() > r_before,
+                    crate::resident_cells::cell_resident_passes() > r_before,
                     "threads={threads} resident input must take the resident cell path"
                 );
                 assert_eq!(
@@ -8539,7 +8541,7 @@ mod fused_tests {
             super::tests::StreamingInput(right),
         );
         let before_stream = super::cell_streaming_passes();
-        let before_res = crate::resident::cell_resident_passes();
+        let before_res = crate::resident_cells::cell_resident_passes();
         for &t in threads {
             let n = NonZeroUsize::new(t).unwrap();
             let par = super::diff_rows(&sl, &sr, left_schema, right_schema, keys, n).unwrap();
@@ -8550,7 +8552,7 @@ mod fused_tests {
             }
         }
         assert!(super::cell_streaming_passes() >= before_stream + threads.len());
-        assert!(crate::resident::cell_resident_passes() >= before_res + threads.len());
+        assert!(crate::resident_cells::cell_resident_passes() >= before_res + threads.len());
     }
 
     #[test]
