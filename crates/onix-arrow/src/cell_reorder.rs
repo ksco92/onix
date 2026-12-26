@@ -142,7 +142,7 @@ struct MergePair<'a, T> {
     out: &'a mut [T],
 }
 
-fn parallel_sort_by<T: Send + Sync + Copy>(
+pub(crate) fn parallel_sort_by<T: Send + Sync + Copy>(
     slice: &mut [T],
     threads: usize,
     cmp: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync),

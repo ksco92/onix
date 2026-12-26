@@ -64,6 +64,7 @@ mod json_rows;
 mod options;
 #[cfg(feature = "profile")]
 pub mod profile;
+mod resident;
 mod row_diff;
 mod schema;
 pub mod spool;

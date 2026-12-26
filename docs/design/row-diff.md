@@ -27,10 +27,16 @@ partition to anonymous temporary IPC files (`RightFuse`); the left is
 then re-read and materialized in the same pass (`reread_left`), and
 the cell pass compares and renders one partition at a time across the
 workers (`diff_cells_streaming`), finding each column's changed cells
-in one mask (`changed_mask`) that equals the per-cell decision. Every
-partitioning is by key hash and every reduction is order-independent or
-restored to batch order, so parallel output is byte-identical to the
-single-threaded path.
+in one mask (`changed_mask`) that equals the per-cell decision. When
+both inputs are already resident in memory (`MemoryInput`),
+`try_diff_rows_resident` skips the temporary spill files and left
+re-read: it records compact `(batch, row)` pairs during hashing and
+compares value columns directly against the resident batches before
+feeding `cell_reorder::reorder_output`. Streaming and spooled inputs
+remain on the partitioned spill path so out-of-core diffs stay memory
+bounded. Every partitioning is by key hash and every reduction is
+order-independent or restored to batch order, so parallel output is
+byte-identical to the single-threaded path.
 
 ## Hashing
 
