@@ -5,6 +5,7 @@ from __future__ import annotations
 import decimal
 import hashlib
 import random
+import threading
 import time as time_module
 from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone
@@ -656,6 +657,78 @@ def test_thread_count_preserves_duplicate_and_null_key_output() -> None:
     assert parallel.summary() == single.summary()
     assert parallel.to_json() == single.to_json()
     assert _members_equal(parallel, single)
+
+
+def test_single_chunk_polars_dataframe_matches_across_threads() -> None:
+    """A single-chunk 70k-row polars DataFrame diffs byte-identically at threads=1 and 4."""
+    n = 70_000
+    left_ids = list(range(n))
+    left_ids[10] = 100_001
+    left_ids[32_768] = 32_767
+    right_ids = list(range(n))
+    right_ids[10] = 200_001
+    right_ids[65_536] = 65_535
+    left_vals = [i * 10 for i in range(n)]
+    right_vals = [i * 10 + (1 if i % 1_000 == 0 else 0) for i in range(n)]
+    schema = {"id": pl.Int64, "v": pl.Int64}
+    left = pl.DataFrame({"id": left_ids, "v": left_vals}, schema=schema)
+    right = pl.DataFrame({"id": right_ids, "v": right_vals}, schema=schema)
+    assert left.n_chunks() == 1
+    assert right.n_chunks() == 1
+
+    single = diff_tables(left, right, key=["id"], threads=1)
+    parallel = diff_tables(left, right, key=["id"], threads=4)
+    assert single.summary()["rows_added"] == 2
+    assert single.summary()["rows_removed"] == 2
+    assert single.summary()["duplicate_keys"] == 2
+    assert single.summary()["rows_changed"] == 70
+    assert parallel.summary() == single.summary()
+    assert all(
+        _member_ipc(parallel, member) == _member_ipc(single, member)
+        for member in ("rows_added", "rows_removed", "cells_changed", "duplicate_keys")
+    )
+
+
+def test_diff_tables_releases_gil() -> None:
+    """A sibling Python thread advances while diff_tables executes its row diff."""
+    n = 100_000
+    left = pa.table(
+        {
+            "id": pa.array(range(n), pa.int64()),
+            "v": pa.array(range(n), pa.int64()),
+            "s": pa.array([f"left-{i}" for i in range(n)], pa.string()),
+        },
+    )
+    right = pa.table(
+        {
+            "id": pa.array(range(n), pa.int64()),
+            "v": pa.array(range(1, n + 1), pa.int64()),
+            "s": pa.array([f"right-{i}" for i in range(n)], pa.string()),
+        },
+    )
+    ready = threading.Event()
+    stop = threading.Event()
+    ticks = 0
+
+    def spin() -> None:
+        nonlocal ticks
+        ready.set()
+        while not stop.is_set():
+            ticks += 1
+
+    worker = threading.Thread(target=spin)
+    worker.start()
+    try:
+        assert ready.wait(timeout=5.0)
+        before = ticks
+        diff = diff_tables(left, right, key=["id"], threads=1)
+        after = ticks
+    finally:
+        stop.set()
+        worker.join(timeout=5.0)
+
+    assert diff.summary()["rows_changed"] == n
+    assert after > before
 
 
 @pytest.mark.parametrize("threads", [0, -1, -8])

@@ -215,6 +215,109 @@ def test_multi_chunk_table_input() -> None:
     _assert_default_changes(diff)
 
 
+def test_arrow_table_and_ephemeral_inputs() -> None:
+    """ArrowTable results and temporary pa.Table/pl.DataFrame expressions diff cleanly."""
+    prev = diff_tables(
+        pa.table({"id": pa.array([1], pa.int64()), "v": pa.array([0], pa.int64())}),
+        pa.table({"id": pa.array([1, 2, 3], pa.int64()), "v": pa.array([0, 20, 30], pa.int64())}),
+        key=["id"],
+    ).rows_added()
+    curr = diff_tables(
+        pa.table({"id": pa.array([1], pa.int64()), "v": pa.array([0], pa.int64())}),
+        pa.table({"id": pa.array([1, 3, 4], pa.int64()), "v": pa.array([0, 31, 40], pa.int64())}),
+        key=["id"],
+    ).rows_added()
+    diff = diff_tables(prev, curr, key=["id"])
+
+    assert diff.summary() == {
+        "columns_added": 0,
+        "columns_removed": 0,
+        "columns_type_changed": 0,
+        "rows_added": 1,
+        "rows_removed": 1,
+        "rows_changed": 1,
+        "duplicate_keys": 0,
+        "null_keys": 0,
+        "cells_changed": 1,
+    }
+    assert pa.table(diff.rows_removed()).column("id").to_pylist() == [2]
+    assert pa.table(diff.rows_added()).column("id").to_pylist() == [4]
+    assert pa.table(diff.cells_changed()).to_pylist() == [
+        {"id": 3, "column": "v", "old_value": "30", "new_value": "31", "change": "value_changed"},
+    ]
+
+    mixed = diff_tables(
+        pa.table({"id": pa.array([1, 2], pa.int64()), "v": pa.array([10, 20], pa.int64())}),
+        pl.DataFrame({"id": [2, 3], "v": [21, 30]}),
+        key=["id"],
+    )
+    assert mixed.summary()["rows_added"] == 1
+    assert mixed.summary()["rows_removed"] == 1
+    assert mixed.summary()["rows_changed"] == 1
+
+
+def test_one_shot_streams_match_in_memory_tables() -> None:
+    """One-shot RecordBatchReader and DuckDB relations match pa.Table and pl.DataFrame at threads=1 and 4."""
+    chunk = 20_000
+    n = chunk * 3
+    left_ids = list(range(n))
+    left_ids[5] = 100_001
+    left_ids[chunk] = chunk - 1
+    right_ids = list(range(n))
+    right_ids[5] = 200_001
+    right_ids[chunk * 2] = chunk * 2 - 1
+    left_vals = [i * 10 for i in range(n)]
+    right_vals = [i * 10 + (1 if i % 1_000 == 1 else 0) for i in range(n)]
+
+    left_batches = [
+        pa.record_batch(
+            {
+                "id": pa.array(left_ids[start : start + chunk], pa.int64()),
+                "v": pa.array(left_vals[start : start + chunk], pa.int64()),
+            },
+        )
+        for start in range(0, n, chunk)
+    ]
+    right_batches = [
+        pa.record_batch(
+            {
+                "id": pa.array(right_ids[start : start + chunk], pa.int64()),
+                "v": pa.array(right_vals[start : start + chunk], pa.int64()),
+            },
+        )
+        for start in range(0, n, chunk)
+    ]
+    left_table = pa.Table.from_batches(left_batches)
+    right_table = pa.Table.from_batches(right_batches)
+    left_pl = pl.from_arrow(left_table)
+    right_pl = pl.from_arrow(right_table)
+    baseline = diff_tables(left_table, right_table, key=["id"], threads=1)
+    assert baseline.summary()["rows_added"] == 2
+    assert baseline.summary()["rows_removed"] == 2
+    assert baseline.summary()["duplicate_keys"] == 2
+    assert baseline.summary()["rows_changed"] == 60
+
+    members = ("rows_added", "rows_removed", "cells_changed", "duplicate_keys")
+    for threads in (1, 4):
+        sources = [
+            ("pyarrow", left_table, right_table),
+            ("polars", left_pl, right_pl),
+            (
+                "reader",
+                pa.RecordBatchReader.from_batches(left_table.schema, left_batches),
+                pa.RecordBatchReader.from_batches(right_table.schema, right_batches),
+            ),
+            ("duckdb", duckdb.from_arrow(left_table), duckdb.from_arrow(right_table)),
+        ]
+        for label, left_src, right_src in sources:
+            other = diff_tables(left_src, right_src, key=["id"], threads=threads)
+            assert other.summary() == baseline.summary(), (label, threads)
+            assert all(
+                pa.table(getattr(other, m)()).equals(pa.table(getattr(baseline, m)()))
+                for m in members
+            ), (label, threads)
+
+
 @pytest.mark.parametrize(("left_lib", "right_lib"), _LIBRARY_PAIRS)
 def test_string_columns_identical_across_libraries(left_lib: str, right_lib: str) -> None:
     """A string column present on both sides is never a type change, whatever library supplies it."""
