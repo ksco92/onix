@@ -19,8 +19,8 @@ use pyo3_arrow::ffi::{ArrayIterator, ArrayReader, to_schema_pycapsule, to_stream
 use pyo3_arrow::input::AnyRecordBatch;
 
 use onix_arrow::{
-    MAX_THREADS, SchemaChange, TableDiff as CoreTableDiff, TableDiffError, TableDiffOptions,
-    TableInput, diff_tables as core_diff_tables, spool,
+    MAX_THREADS, MemoryInput, SchemaChange, TableDiff as CoreTableDiff, TableDiffError,
+    TableDiffOptions, TableInput, diff_tables as core_diff_tables, spool,
 };
 
 /// A record batch reader over one imported input, with its schema attached.
@@ -66,6 +66,70 @@ fn spool_input(obj: &Bound<'_, PyAny>) -> PyResult<SpooledInput> {
     Ok(SpooledInput { file, schema })
 }
 
+/// One imported diff input: already-resident batches stay in memory zero-copy,
+/// while one-shot streams spool to an anonymous [`onix_arrow::spool`] IPC file.
+enum DiffInput {
+    Memory(MemoryInput),
+    Spooled(SpooledInput),
+}
+
+impl TableInput for DiffInput {
+    fn schema(&self) -> SchemaRef {
+        match self {
+            Self::Memory(input) => input.schema(),
+            Self::Spooled(input) => input.schema(),
+        }
+    }
+
+    fn open(&self) -> Result<Box<dyn RecordBatchReader + Send>, TableDiffError> {
+        match self {
+            Self::Memory(input) => input.open(),
+            Self::Spooled(input) => input.open(),
+        }
+    }
+}
+
+/// Returns `true` only for known already-resident table or batch containers;
+/// unknown classes and one-shot streams return `false` and spool to disk.
+fn is_resident_table(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let ty = obj.get_type();
+    let module = ty.module()?;
+    let qualname = ty.qualname()?;
+    Ok(matches!(
+        (
+            module.to_string_lossy().as_ref(),
+            qualname.to_string_lossy().as_ref(),
+        ),
+        ("pyarrow.lib", "Table" | "RecordBatch")
+            | (
+                "polars.dataframe.frame" | "pandas" | "pandas.core.frame",
+                "DataFrame"
+            )
+    ))
+}
+
+/// Imports one Python Arrow input without spooling when it is already resident
+/// in memory, or spools one-shot streams to a temporary IPC file.
+fn import_input(obj: &Bound<'_, PyAny>) -> PyResult<DiffInput> {
+    if let Ok(table) = obj.cast::<ArrowTable>() {
+        let batch = table.get().batch.clone();
+        return Ok(DiffInput::Memory(MemoryInput::new(
+            batch.schema(),
+            vec![batch],
+        )));
+    }
+    let is_array_only = !obj.hasattr("__arrow_c_stream__")? && obj.hasattr("__arrow_c_array__")?;
+    if is_array_only || is_resident_table(obj)? {
+        let reader = import_reader(obj)?;
+        let schema = reader.schema();
+        let batches = reader
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        return Ok(DiffInput::Memory(MemoryInput::new(schema, batches)));
+    }
+    Ok(DiffInput::Spooled(spool_input(obj)?))
+}
+
 /// Diffs two Arrow tables.
 ///
 /// `left` and `right` are any objects implementing the Arrow `PyCapsule`
@@ -96,27 +160,35 @@ pub(crate) fn diff_tables(
     let right = right.clone().unbind();
 
     crate::guard::run_on_worker(py, crate::guard::MAX_DEPTH_CEILING, move || {
-        Python::attach(|py| {
-            let left_input = spool_input(left.bind(py))?;
-            let right_input = spool_input(right.bind(py))?;
-            let mut options = TableDiffOptions::new(key);
-            if let Some(threads) = threads {
-                options = options
-                    .with_threads(threads)
-                    .map_err(|e| map_table_error(&e))?;
-            }
-            let core = core_diff_tables(&left_input, &right_input, &options)
-                .map_err(|e| map_table_error(&e))?;
+        let (left_input, right_input) = Python::attach(|py| -> PyResult<_> {
+            let left_input = import_input(left.bind(py))?;
+            drop(left);
+            let right_input = import_input(right.bind(py))?;
+            drop(right);
+            Ok((left_input, right_input))
+        })?;
 
-            TableDiff::from_core(core)
-        })
+        let mut options = TableDiffOptions::new(key);
+        if let Some(threads) = threads {
+            options = options
+                .with_threads(threads)
+                .map_err(|e| Python::attach(|_| map_table_error(&e)))?;
+        }
+        let core = core_diff_tables(&left_input, &right_input, &options)
+            .map_err(|e| Python::attach(|_| map_table_error(&e)))?;
+        drop((left_input, right_input));
+        let schema_batch = core
+            .schema_record_batch()
+            .map_err(|e| Python::attach(|_| PyValueError::new_err(e.to_string())))?;
+
+        Ok(TableDiff { core, schema_batch })
     })?
 }
 
 /// Turns the Python `threads` argument into an optional thread count: `None`
 /// keeps the [`TableDiffOptions`] default (available parallelism), a value from
 /// 1 to [`MAX_THREADS`] sets the worker count, and anything else is a
-/// `ValueError` raised here — before the inputs are spooled or any thread is
+/// `ValueError` raised here — before the inputs are imported or any thread is
 /// spawned — so an enormous value cannot allocate or spawn first.
 fn resolve_threads(threads: Option<i64>) -> PyResult<Option<NonZeroUsize>> {
     match threads {
@@ -187,17 +259,6 @@ pub(crate) struct TableDiff {
     core: CoreTableDiff,
     /// The `schema_arrow` batch, built once.
     schema_batch: RecordBatch,
-}
-
-impl TableDiff {
-    /// Builds the Python result from a finished core diff.
-    fn from_core(core: CoreTableDiff) -> PyResult<Self> {
-        let schema_batch = core
-            .schema_record_batch()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-
-        Ok(Self { core, schema_batch })
-    }
 }
 
 #[pymethods]

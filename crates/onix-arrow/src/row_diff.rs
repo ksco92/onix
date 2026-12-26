@@ -1154,6 +1154,105 @@ struct SharedSink {
     null_keys: Mutex<HashSet<u128>>,
 }
 
+/// Maximum rows per batch sent to parallel workers; larger batches split via zero-copy slicing.
+const PARALLEL_CHUNK_ROWS: usize = 32_768;
+
+fn for_each_chunk<E>(
+    batch: RecordBatch,
+    mut emit: impl FnMut(RecordBatch) -> Result<(), E>,
+) -> Result<(), E> {
+    let rows = batch.num_rows();
+    if rows <= PARALLEL_CHUNK_ROWS {
+        return emit(batch);
+    }
+    for offset in (0..rows).step_by(PARALLEL_CHUNK_ROWS) {
+        let len = (rows - offset).min(PARALLEL_CHUNK_ROWS);
+        emit(batch.slice(offset, len))?;
+    }
+    Ok(())
+}
+
+fn feed_hash_batches(
+    prefix: Vec<RecordBatch>,
+    mut reader: Box<dyn RecordBatchReader + Send>,
+    tx: &std::sync::mpsc::SyncSender<(u64, RecordBatch)>,
+) -> Option<TableDiffError> {
+    let mut at = 0u64;
+    let mut send = |batch: RecordBatch| {
+        for_each_chunk(batch, |chunk| {
+            let start = at;
+            at += chunk.num_rows() as u64;
+            tx.send((start, chunk))
+        })
+    };
+    for batch in prefix {
+        if send(batch).is_err() {
+            return None;
+        }
+    }
+    loop {
+        let batch = accum!("spool decode (reader.next)", reader.next())?;
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(e) => return Some(read_error(&e)),
+        };
+        if send(batch).is_err() {
+            return None;
+        }
+    }
+}
+
+fn run_hash_worker(
+    rx: &Mutex<std::sync::mpsc::Receiver<(u64, RecordBatch)>>,
+    columns: &SideColumns,
+    config: &HashConfig<'_>,
+    hook: &BatchHook<'_>,
+    keep_pairs: bool,
+    sink: &SharedSink,
+) -> Result<(), TableDiffError> {
+    let partitions = sink.parts.len();
+    let mut local: Vec<HashPartition> = (0..partitions).map(|_| Vec::new()).collect();
+    let mut local_nulls = HashSet::new();
+    loop {
+        let batch = {
+            let Ok(guard) = rx.lock() else { break };
+            guard.recv()
+        };
+        let Ok((at, batch)) = batch else { break };
+        let pairs = hash_batch_row_pairs(
+            &batch,
+            columns,
+            config.key_names,
+            config.value_names,
+            config.hasher,
+        )?;
+        hook(at, &batch, &pairs)?;
+        for (key_hash, row_hash, key_is_null) in pairs {
+            if key_is_null {
+                local_nulls.insert(key_hash);
+            }
+            if keep_pairs {
+                local[partition_of(key_hash, partitions)].push((key_hash, row_hash));
+            }
+        }
+        for (partition, rows) in local.iter_mut().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let Ok(mut shared) = sink.parts[partition].lock() else {
+                break;
+            };
+            shared.append(rows);
+        }
+    }
+    if !local_nulls.is_empty()
+        && let Ok(mut shared) = sink.null_keys.lock()
+    {
+        shared.extend(local_nulls);
+    }
+    Ok(())
+}
+
 /// Streams one reader across `config.threads` workers into the shared
 /// per-partition buffers, each worker holding at most one batch's rows. Joins
 /// every worker on every exit path, so a panic is [`TableDiffError::WorkerPanicked`].
@@ -1169,9 +1268,6 @@ fn hash_side_parallel(
     #[cfg(test)]
     PARALLEL_HASH_PASSES.with(|count| count.set(count.get() + 1));
     let threads = config.threads;
-    let hasher = config.hasher;
-    let key_names = config.key_names;
-    let value_names = config.value_names;
     let sink = SharedSink {
         parts: (0..partitions).map(|_| Mutex::new(Vec::new())).collect(),
         null_keys: Mutex::new(HashSet::new()),
@@ -1188,77 +1284,14 @@ fn hash_side_parallel(
         for _ in 0..threads {
             let rx = Arc::clone(&rx);
             let sink = &sink;
-            handles.push(scope.spawn(move || -> Result<(), TableDiffError> {
-                let mut local: Vec<HashPartition> = (0..partitions).map(|_| Vec::new()).collect();
-                let mut local_nulls = HashSet::new();
-                loop {
-                    let batch = {
-                        let Ok(guard) = rx.lock() else { break };
-                        guard.recv()
-                    };
-                    let Ok((at, batch)) = batch else { break };
-                    let pairs =
-                        hash_batch_row_pairs(&batch, columns, key_names, value_names, hasher)?;
-                    hook(at, &batch, &pairs)?;
-                    for (key_hash, row_hash, key_is_null) in pairs {
-                        if key_is_null {
-                            local_nulls.insert(key_hash);
-                        }
-                        if keep_pairs {
-                            local[partition_of(key_hash, partitions)].push((key_hash, row_hash));
-                        }
-                    }
-                    for (partition, rows) in local.iter_mut().enumerate() {
-                        if rows.is_empty() {
-                            continue;
-                        }
-                        let Ok(mut shared) = sink.parts[partition].lock() else {
-                            break;
-                        };
-                        shared.append(rows);
-                    }
-                }
-                if !local_nulls.is_empty()
-                    && let Ok(mut shared) = sink.null_keys.lock()
-                {
-                    shared.extend(local_nulls);
-                }
-                Ok(())
-            }));
+            handles.push(
+                scope.spawn(move || run_hash_worker(&rx, columns, config, hook, keep_pairs, sink)),
+            );
         }
         // Only the workers hold the receiver now, so a full stop (every worker
         // gone) lets the send below fail instead of blocking.
         drop(rx);
-        let mut read_err = None;
-        'feed: {
-            let mut at = 0u64;
-            let mut send = |batch: RecordBatch| {
-                at += batch.num_rows() as u64;
-                tx.send((at - batch.num_rows() as u64, batch))
-            };
-            for batch in prefix {
-                if send(batch).is_err() {
-                    break 'feed;
-                }
-            }
-            let mut reader = reader;
-            loop {
-                let Some(batch) = accum!("spool decode (reader.next)", reader.next()) else {
-                    break;
-                };
-                match batch {
-                    Ok(b) => {
-                        if send(b).is_err() {
-                            break 'feed;
-                        }
-                    }
-                    Err(e) => {
-                        read_err = Some(read_error(&e));
-                        break 'feed;
-                    }
-                }
-            }
-        }
+        let read_err = feed_hash_batches(prefix, reader, &tx);
         drop(tx);
         // Join on every path so a worker panic becomes a typed error; a worker
         // error or panic takes precedence over the read error.
@@ -1404,6 +1437,68 @@ where
     outcome
 }
 
+fn feed_key_hashed_batches<T>(
+    mut reader: Box<dyn RecordBatchReader + Send>,
+    stop: &AtomicBool,
+    fwd_tx: &std::sync::mpsc::SyncSender<(usize, RecordBatch)>,
+    back_tx: &std::sync::mpsc::SyncSender<Result<OrderedPayload<T>, TableDiffError>>,
+) {
+    let mut idx = 0usize;
+    while let Some(batch) = accum!("spool decode (reader.next)", reader.next()) {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(e) => {
+                let _ = back_tx.send(Err(read_error(&e)));
+                break;
+            }
+        };
+        let sent = for_each_chunk(batch, |chunk| {
+            let current = idx;
+            idx += 1;
+            fwd_tx.send((current, chunk))
+        });
+        if sent.is_err() {
+            break;
+        }
+    }
+}
+
+fn run_key_hash_worker<T, P>(
+    fwd_rx: &Mutex<std::sync::mpsc::Receiver<(usize, RecordBatch)>>,
+    back_tx: &std::sync::mpsc::SyncSender<Result<OrderedPayload<T>, TableDiffError>>,
+    stop: &AtomicBool,
+    key_columns: &[usize],
+    key_names: &[&str],
+    hasher: &RowHasher,
+    prep: &P,
+) where
+    P: Fn(&RecordBatch, &[u128]) -> Result<T, TableDiffError> + Sync,
+{
+    loop {
+        let msg = {
+            let Ok(guard) = fwd_rx.lock() else { break };
+            guard.recv()
+        };
+        let Ok((idx, batch)) = msg else { break };
+        // Once stopped, drain the forward channel without hashing so the reader
+        // never blocks on a full buffer.
+        if stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let result =
+            hash_batch_keys(&batch, key_columns, key_names, hasher).and_then(|key_hashes| {
+                let prepared = prep(&batch, &key_hashes)?;
+                Ok((idx, batch, key_hashes, prepared))
+            });
+        if back_tx.send(result).is_err() {
+            break;
+        }
+    }
+}
+
 /// The parallel counterpart of [`for_each_batch_with_key_hashes`]: a reader thread
 /// feeds `threads` workers over bounded channels, and `visit` runs on this thread
 /// in batch order. An error or worker panic stops the scan and drains the channels.
@@ -1434,31 +1529,7 @@ where
         let reader_handle = {
             let stop = Arc::clone(&stop);
             let back_tx = back_tx.clone();
-            scope.spawn(move || {
-                let mut reader = reader.enumerate();
-                // The reader thread decodes the spool serially while the workers
-                // hash in parallel, so the decode wall is the re-read cost.
-                loop {
-                    let Some((idx, batch)) = accum!("spool decode (reader.next)", reader.next())
-                    else {
-                        break;
-                    };
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match batch {
-                        Ok(b) => {
-                            if fwd_tx.send((idx, b)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = back_tx.send(Err(read_error(&e)));
-                            break;
-                        }
-                    }
-                }
-            })
+            scope.spawn(move || feed_key_hashed_batches(reader, &stop, &fwd_tx, &back_tx))
         };
 
         let mut worker_handles = Vec::with_capacity(threads);
@@ -1468,30 +1539,15 @@ where
             let stop = Arc::clone(&stop);
             let prep = &prep;
             worker_handles.push(scope.spawn(move || {
-                loop {
-                    let msg = {
-                        let Ok(guard) = fwd_rx.lock() else { break };
-                        guard.recv()
-                    };
-                    let Ok((idx, batch)) = msg else { break };
-                    // Once stopped, drain the forward channel without hashing so
-                    // the reader never blocks on a full buffer.
-                    if stop.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let result = hash_batch_keys(&batch, key_columns, key_names, hasher).and_then(
-                        |key_hashes| {
-                            let prepared = prep(&batch, &key_hashes)?;
-                            Ok((idx, batch, key_hashes, prepared))
-                        },
-                    );
-                    let failed = result.is_err();
-                    // The consumer sets `stop` on the first error, so a worker that keeps going
-                    // after a failed batch only drains.
-                    if back_tx.send(result).is_err() || failed {
-                        break;
-                    }
-                }
+                run_key_hash_worker(
+                    &fwd_rx,
+                    &back_tx,
+                    &stop,
+                    key_columns,
+                    key_names,
+                    hasher,
+                    prep,
+                );
             }));
         }
 
@@ -1576,25 +1632,32 @@ fn owned_batch(batch: RecordBatch, source_rows: usize) -> Result<RecordBatch, Ta
     unshared_batch(batch)
 }
 
-/// `batch` with each column passed through [`unshared`], whatever its share of
-/// the source.
-fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
+/// Rebuilds `batch` with each column passed through `map`, returning `batch`
+/// unchanged when every column returns `None`.
+fn map_batch_columns(
+    batch: RecordBatch,
+    mut map: impl FnMut(&ArrayRef) -> Result<Option<ArrayRef>, TableDiffError>,
+) -> Result<RecordBatch, TableDiffError> {
     let mut columns = Vec::with_capacity(batch.num_columns());
-    let mut copied = false;
+    let mut changed = false;
     for column in batch.columns() {
-        match unshared(column)? {
-            Some(owned) => {
-                copied = true;
-                columns.push(owned);
+        match map(column)? {
+            Some(mapped) => {
+                changed = true;
+                columns.push(mapped);
             }
             None => columns.push(column.clone()),
         }
     }
-    if !copied {
+    if !changed {
         return Ok(batch);
     }
     let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
     RecordBatch::try_new_with_options(batch.schema(), columns, &options).map_err(|e| read_error(&e))
+}
+
+fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
+    map_batch_columns(batch, unshared)
 }
 
 /// A copy of `array` in which every buffer that is a slice of a much larger
@@ -1818,8 +1881,43 @@ fn dup_key_batch(
     )
 }
 
-/// Concatenates batches into one, or returns an empty batch of `schema` when
-/// there are none.
+/// Compacts `Utf8View` and `BinaryView` variadic buffers recursively, returning
+/// `None` when `array` has no `Utf8View` or `BinaryView` type (self or
+/// descendant). Recurses once per nesting level, which the schema check bounds
+/// at [`crate::MAX_NESTING_DEPTH`].
+fn compact_view_array(array: &ArrayRef) -> Result<Option<ArrayRef>, TableDiffError> {
+    match array.data_type() {
+        DataType::Utf8View => Ok(Some(Arc::new(array.as_string_view().gc()) as ArrayRef)),
+        DataType::BinaryView => Ok(Some(Arc::new(array.as_binary_view().gc()) as ArrayRef)),
+        _ => {
+            let data = array.to_data();
+            let mut changed = false;
+            let mut children = Vec::with_capacity(data.child_data().len());
+            for child in data.child_data() {
+                match compact_view_array(&arrow_array::make_array(child.clone()))? {
+                    Some(compacted) => {
+                        changed = true;
+                        children.push(compacted.to_data());
+                    }
+                    None => children.push(child.clone()),
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let rebuilt = data
+                .into_builder()
+                .child_data(children)
+                .build()
+                .map_err(|e| read_error(&e))?;
+            Ok(Some(arrow_array::make_array(rebuilt)))
+        }
+    }
+}
+
+/// Concatenates batches into one (compacting any `Utf8View`/`BinaryView`
+/// variadic buffers so output IPC bytes are independent of input chunking), or
+/// returns an empty batch of `schema` when there are none.
 fn concat_or_empty(
     schema: &SchemaRef,
     batches: &[RecordBatch],
@@ -1827,7 +1925,9 @@ fn concat_or_empty(
     if batches.is_empty() {
         return Ok(RecordBatch::new_empty(schema.clone()));
     }
-    arrow_select::concat::concat_batches(schema, batches).map_err(|e| read_error(&e))
+    let batch =
+        arrow_select::concat::concat_batches(schema, batches).map_err(|e| read_error(&e))?;
+    map_batch_columns(batch, compact_view_array)
 }
 
 /// The output schema of the duplicate-key report: each key column (decoded to
@@ -8366,13 +8466,114 @@ mod fused_tests {
     }
 
     #[test]
-    fn hash_side_parallel_hands_each_batch_its_first_row_position() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let batch = |ids: Vec<i64>| {
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
+    fn single_large_batch_matches_sequential_across_chunk_boundaries() {
+        let chunk = super::PARALLEL_CHUNK_ROWS;
+        let n = 100_000usize;
+        assert!(n > chunk * 3);
+        let mut left_ids: Vec<i64> = (0..n).map(|i| i64::try_from(i).unwrap()).collect();
+        let mut right_ids = left_ids.clone();
+        // Duplicates straddle the first two chunk boundaries; removed/added rows span chunks.
+        left_ids[10] = 200_001;
+        left_ids[chunk] = i64::try_from(chunk - 1).unwrap();
+        right_ids[10] = 300_001;
+        right_ids[chunk * 2] = i64::try_from(chunk * 2 - 1).unwrap();
+        let left_vals: Vec<i64> = (0..n).map(|i| i64::try_from(i * 10).unwrap()).collect();
+        let right_vals: Vec<i64> = (0..n)
+            .map(|i| i64::try_from(i * 10 + usize::from(i % 1_000 == 0)).unwrap())
+            .collect();
+        let struct_fields =
+            arrow_schema::Fields::from(vec![Field::new("label", DataType::Utf8View, false)]);
+        let list_field = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("sv", DataType::Utf8View, false),
+            Field::new("bv", DataType::BinaryView, false),
+            Field::new("st", DataType::Struct(struct_fields.clone()), false),
+            Field::new("ls", DataType::List(list_field.clone()), false),
+        ]));
+        let make_input = |ids: Vec<i64>, vals: Vec<i64>| {
+            let sv: StringViewArray = (0..n).map(|i| Some(format!("sv-{i:08}-payload"))).collect();
+            let bv: arrow_array::BinaryViewArray = (0..n)
+                .map(|i| Some(format!("bv-{i:08}-payload").into_bytes()))
+                .collect();
+            let st_inner: StringViewArray =
+                (0..n).map(|i| Some(format!("st-{i:08}-payload"))).collect();
+            let st = arrow_array::StructArray::new(
+                struct_fields.clone(),
+                vec![Arc::new(st_inner) as ArrayRef],
+                None,
+            );
+            let ls_values: StringViewArray =
+                (0..n).map(|i| Some(format!("ls-{i:08}-payload"))).collect();
+            let offsets = arrow_buffer::OffsetBuffer::new(
+                (0..=n).map(|i| i32::try_from(i).unwrap()).collect(),
+            );
+            let ls = arrow_array::ListArray::new(
+                list_field.clone(),
+                offsets,
+                Arc::new(ls_values) as ArrayRef,
+                None,
+            );
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)) as ArrayRef,
+                    Arc::new(Int64Array::from(vals)) as ArrayRef,
+                    Arc::new(sv) as ArrayRef,
+                    Arc::new(bv) as ArrayRef,
+                    Arc::new(st) as ArrayRef,
+                    Arc::new(ls) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            MemoryInput::new(schema.clone(), vec![batch])
         };
-        let prefix = vec![batch(vec![1, 2, 3])];
-        let rest = MemoryInput::new(schema.clone(), vec![batch(vec![4]), batch(vec![5, 6])]);
+        let left = make_input(left_ids, left_vals);
+        let right = make_input(right_ids, right_vals);
+
+        let sequential = super::diff_rows(
+            &left,
+            &right,
+            &schema,
+            &schema,
+            &["id".to_string()],
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let hash_before = super::parallel_hash_passes();
+        let cell_before = super::cell_streaming_passes();
+        let parallel = super::diff_rows(
+            &left,
+            &right,
+            &schema,
+            &schema,
+            &["id".to_string()],
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+
+        assert!(super::parallel_hash_passes() > hash_before);
+        assert!(super::cell_streaming_passes() > cell_before);
+        assert_eq!(
+            (
+                sequential.counts.rows_removed,
+                sequential.counts.rows_added,
+                sequential.counts.duplicate_keys,
+                sequential.counts.rows_changed,
+            ),
+            (2, 2, 2, 100)
+        );
+        assert_eq!(parallel, sequential);
+        assert_eq!(output_bytes(&parallel), output_bytes(&sequential));
+    }
+
+    fn seen_batches(
+        schema: SchemaRef,
+        prefix: Vec<RecordBatch>,
+        rest: Vec<RecordBatch>,
+    ) -> Vec<(u64, usize)> {
+        let rest = MemoryInput::new(schema, rest);
         let hasher = super::RowHasher::new().unwrap();
         let columns = super::SideColumns {
             key: vec![0],
@@ -8401,7 +8602,143 @@ mod fused_tests {
         .unwrap();
         let mut seen = seen.into_inner().unwrap();
         seen.sort_unstable();
+        seen
+    }
+
+    #[test]
+    fn hash_side_parallel_hands_each_batch_its_first_row_position() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let batch = |ids: Vec<i64>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
+        };
+        let seen = seen_batches(
+            schema.clone(),
+            vec![batch(vec![1, 2, 3])],
+            vec![batch(vec![4]), batch(vec![5, 6])],
+        );
         assert_eq!(seen, vec![(0, 3), (3, 1), (4, 2)]);
+    }
+
+    #[test]
+    fn hash_side_parallel_splits_large_batches_preserving_row_positions() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let batch = |rows: usize| {
+            let ids = vec![1i64; rows];
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
+        };
+        let chunk = super::PARALLEL_CHUNK_ROWS;
+        let seen = seen_batches(
+            schema.clone(),
+            vec![batch(0), batch(chunk)],
+            vec![batch(chunk + 1)],
+        );
+        assert_eq!(
+            seen,
+            vec![
+                (0, 0),
+                (0, chunk),
+                (u64::try_from(chunk).unwrap(), chunk),
+                (u64::try_from(chunk * 2).unwrap(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn concat_or_empty_compacts_view_variadic_buffers() {
+        use arrow_array::cast::AsArray;
+        let struct_fields =
+            arrow_schema::Fields::from(vec![Field::new("nested_s", DataType::Utf8View, false)]);
+        let list_field = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            Field::new("b", DataType::BinaryView, false),
+            Field::new("st", DataType::Struct(struct_fields.clone()), false),
+            Field::new("ls", DataType::List(list_field.clone()), false),
+        ]));
+        let strings: StringViewArray = (0..200).map(|i| Some(long("view", i))).collect();
+        let bins: arrow_array::BinaryViewArray = (0..200)
+            .map(|i| Some(long("bin", i).into_bytes()))
+            .collect();
+        let st_strings: StringViewArray = (0..200).map(|i| Some(long("struct", i))).collect();
+        let st = arrow_array::StructArray::new(
+            struct_fields,
+            vec![Arc::new(st_strings) as ArrayRef],
+            None,
+        );
+        let ls_strings: StringViewArray = (0..200).map(|i| Some(long("list", i))).collect();
+        let offsets = arrow_buffer::OffsetBuffer::new((0..=200i32).collect());
+        let ls = arrow_array::ListArray::new(
+            list_field,
+            offsets,
+            Arc::new(ls_strings) as ArrayRef,
+            None,
+        );
+        let full = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(strings) as ArrayRef,
+                Arc::new(bins) as ArrayRef,
+                Arc::new(st) as ArrayRef,
+                Arc::new(ls) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let mask = BooleanArray::from((0..200).map(|i| i == 0 || i == 100).collect::<Vec<_>>());
+        let unsplit_filtered = arrow_select::filter::filter_record_batch(&full, &mask).unwrap();
+        let unsplit = super::concat_or_empty(&schema, &[unsplit_filtered]).unwrap();
+        let split =
+            super::concat_or_empty(&schema, &[full.slice(0, 1), full.slice(100, 1)]).unwrap();
+
+        let view_bytes = |buffers: &[arrow_buffer::Buffer]| -> usize {
+            buffers.iter().map(arrow_buffer::Buffer::len).sum()
+        };
+        for (label, batch) in [("unsplit", &unsplit), ("split", &split)] {
+            let utf8_bytes = view_bytes(batch.column(0).as_string_view().data_buffers());
+            let bin_bytes = view_bytes(batch.column(1).as_binary_view().data_buffers());
+            let struct_bytes = view_bytes(
+                batch
+                    .column(2)
+                    .as_struct()
+                    .column(0)
+                    .as_string_view()
+                    .data_buffers(),
+            );
+            let list_bytes = view_bytes(
+                batch
+                    .column(3)
+                    .as_list::<i32>()
+                    .values()
+                    .as_string_view()
+                    .data_buffers(),
+            );
+            assert!(
+                utf8_bytes < 1024,
+                "{label} utf8_view compacted: {utf8_bytes}"
+            );
+            assert!(
+                bin_bytes < 1024,
+                "{label} binary_view compacted: {bin_bytes}"
+            );
+            assert!(
+                struct_bytes < 1024,
+                "{label} struct utf8_view compacted: {struct_bytes}"
+            );
+            assert!(
+                list_bytes < 1024,
+                "{label} list utf8_view compacted: {list_bytes}"
+            );
+        }
+        assert_eq!(ipc_bytes(&[split], &schema), ipc_bytes(&[unsplit], &schema));
+
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        assert!(super::compact_view_array(&ints).unwrap().is_none());
+        let int_struct: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            arrow_schema::Fields::from(vec![Field::new("n", DataType::Int64, false)]),
+            vec![ints],
+            None,
+        ));
+        assert!(super::compact_view_array(&int_struct).unwrap().is_none());
     }
 
     #[test]
