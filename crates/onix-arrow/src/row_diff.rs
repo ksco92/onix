@@ -9168,6 +9168,10 @@ mod fused_tests {
         for array in &arrays {
             let renderer = super::SideRenderer::new(array, &opts).unwrap();
             let formatter = arrow_cast::display::ArrayFormatter::try_new(array, &opts).unwrap();
+            let expects_direct = matches!(
+                array.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Boolean
+            );
             for row in 0..array.len() {
                 if array.is_null(row) {
                     assert_eq!(
@@ -9178,6 +9182,10 @@ mod fused_tests {
                 }
                 let mut expected = String::new();
                 formatter.value(row).write(&mut expected).unwrap();
+                assert_eq!(
+                    renderer.direct_str(row),
+                    expects_direct.then_some(expected.as_str())
+                );
                 assert_eq!(renderer.render(row, "c").unwrap(), expected);
                 let direct = super::render_side(false, &renderer, row, "c", "", &mut buf).unwrap();
                 assert_eq!(direct, Some(expected.as_str()));

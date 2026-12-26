@@ -519,8 +519,9 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::{
-        CellColumnBuilders, CellColumns, Reorder, RowRanks, SHARD_MIN_ROWS_OVERRIDE,
-        SHARDED_OUTPUT_PASSES, compute_row_ranks, parallel_sort_by, reorder_output, scatter_cells,
+        CellColumnBuilders, CellColumns, PARALLEL_SHARD_CHUNK_ROWS, PARALLEL_SHARD_MIN_ROWS,
+        Reorder, RowRanks, SHARD_MIN_ROWS_OVERRIDE, SHARDED_OUTPUT_PASSES, compute_row_ranks,
+        parallel_sort_by, reorder_output, scatter_cells, shard_chunk_rows, shard_min_rows,
         shard_range, worker_count,
     };
 
@@ -666,6 +667,8 @@ mod tests {
 
     #[test]
     fn sharded_output_matches_unsharded_across_key_types_and_width_gate() {
+        assert_eq!(shard_min_rows(), PARALLEL_SHARD_MIN_ROWS);
+        assert_eq!(shard_chunk_rows(), PARALLEL_SHARD_CHUNK_ROWS);
         for (total, shards) in [(10, 3), (17, 4), (32, 8), (5, 5)] {
             let mut covered = 0usize;
             for idx in 0..shards {
@@ -708,9 +711,11 @@ mod tests {
 
         SHARD_MIN_ROWS_OVERRIDE.with(|g| g.set(Some(2)));
         for (key_arr, in_dt, out_dt) in key_cases {
+            let seq_before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
             let (r_seq, out_schema) =
                 make_sharded_reorder(key_arr.clone(), in_dt.clone(), out_dt.clone(), 6);
             let seq = reorder_output(r_seq, std::slice::from_ref(&out_dt), &out_schema, 1).unwrap();
+            assert_eq!(SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get), seq_before);
             for threads in [2usize, 4, 8] {
                 let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
                 let (r_par, _) =
@@ -723,20 +728,28 @@ mod tests {
             }
         }
 
-        // Bandwidth-heavy cells (> SHARD_MAX_AVG_BYTES) stay single-pass unsharded.
-        let wide_key: ArrayRef = Arc::new(Int64Array::from(
+        // Bandwidth-heavy cells or keys (> SHARD_MAX_AVG_BYTES) stay single-pass unsharded.
+        let wide_int_key: ArrayRef = Arc::new(Int64Array::from(
             (0..n)
                 .map(|i| i64::try_from(i).unwrap())
                 .collect::<Vec<_>>(),
         ));
-        let (r_seq, out_schema) =
-            make_sharded_reorder(wide_key.clone(), DataType::Int64, DataType::Int64, 256);
-        let seq = reorder_output(r_seq, &[DataType::Int64], &out_schema, 1).unwrap();
-        let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
-        let (r_par, _) = make_sharded_reorder(wide_key, DataType::Int64, DataType::Int64, 256);
-        let par = reorder_output(r_par, &[DataType::Int64], &out_schema, 4).unwrap();
+        let wide_str_key: ArrayRef = Arc::new(StringArray::from(
+            (0..n).map(|i| format!("{i:0>256}")).collect::<Vec<_>>(),
+        ));
+        for (key_arr, dt, cell_w) in [
+            (wide_int_key, DataType::Int64, 256usize),
+            (wide_str_key, DataType::Utf8, 6usize),
+        ] {
+            let (r_seq, out_schema) =
+                make_sharded_reorder(key_arr.clone(), dt.clone(), dt.clone(), cell_w);
+            let seq = reorder_output(r_seq, std::slice::from_ref(&dt), &out_schema, 1).unwrap();
+            let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
+            let (r_par, _) = make_sharded_reorder(key_arr, dt.clone(), dt.clone(), cell_w);
+            let par = reorder_output(r_par, std::slice::from_ref(&dt), &out_schema, 4).unwrap();
+            assert_eq!(SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get), before);
+            assert_eq!(par, seq);
+        }
         SHARD_MIN_ROWS_OVERRIDE.with(|g| g.set(None));
-        assert_eq!(SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get), before);
-        assert_eq!(par, seq);
     }
 }
