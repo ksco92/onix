@@ -13,6 +13,33 @@ use crate::row_diff::{cmp_key_rows, decoded, join_results, read_error};
 
 pub(crate) const PARALLEL_SORT_MIN_LEN: usize = 8_192;
 pub(crate) const PARALLEL_INTERLEAVE_MIN_ROWS: usize = 4_096;
+const PARALLEL_SHARD_MIN_ROWS: usize = 32_768;
+const PARALLEL_SHARD_CHUNK_ROWS: usize = 8_192;
+/// Skip shard+concat on very wide columns (>128 B/cell), where a second copy in
+/// `concat` costs more memory bandwidth and RSS than single-pass `interleave`.
+const SHARD_MAX_AVG_BYTES: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    static SHARD_MIN_ROWS_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SHARDED_OUTPUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn shard_min_rows() -> usize {
+    #[cfg(test)]
+    if let Some(v) = SHARD_MIN_ROWS_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    PARALLEL_SHARD_MIN_ROWS
+}
+
+fn shard_chunk_rows() -> usize {
+    #[cfg(test)]
+    if let Some(v) = SHARD_MIN_ROWS_OVERRIDE.with(std::cell::Cell::get) {
+        return v.clamp(1, PARALLEL_SHARD_CHUNK_ROWS);
+    }
+    PARALLEL_SHARD_CHUNK_ROWS
+}
 
 pub(crate) fn worker_count(
     rows: usize,
@@ -302,33 +329,128 @@ fn scatter_cells(
     (sources, UInt32Array::from(key_take))
 }
 
-enum OutputJob<'a> {
-    Key(&'a ArrayRef, &'a DataType),
+enum PreparedColumn {
+    Key(ArrayRef),
     Cell(Vec<ArrayRef>),
 }
 
-fn run_output_job(
-    job: OutputJob<'_>,
-    key_take: &UInt32Array,
-    sources: &[(usize, usize)],
-) -> Result<ArrayRef, TableDiffError> {
-    match job {
-        OutputJob::Key(column, output_type) => {
-            let decoded_column = decoded(column)?;
-            let cast =
-                arrow_cast::cast(&decoded_column, output_type).map_err(|e| read_error(&e))?;
-            arrow_select::take::take(&cast, key_take, None).map_err(|e| read_error(&e))
+impl PreparedColumn {
+    fn avg_bytes_per_row(&self, total_rows: usize) -> usize {
+        match self {
+            PreparedColumn::Key(cast) => cast.get_array_memory_size() / cast.len().max(1),
+            PreparedColumn::Cell(parts) => {
+                let bytes: usize = parts.iter().map(Array::get_array_memory_size).sum();
+                bytes / total_rows.max(1)
+            }
         }
-        OutputJob::Cell(parts) => {
-            let refs: Vec<&dyn Array> = parts.iter().map(AsRef::as_ref).collect();
-            arrow_select::interleave::interleave(&refs, sources).map_err(|e| read_error(&e))
+    }
+
+    fn run_shard(
+        &self,
+        key_take: &UInt32Array,
+        sources: &[(usize, usize)],
+        lo: usize,
+        hi: usize,
+    ) -> Result<ArrayRef, TableDiffError> {
+        match self {
+            PreparedColumn::Key(cast) => {
+                let slice = key_take.slice(lo, hi - lo);
+                arrow_select::take::take(cast, &slice, None).map_err(|e| read_error(&e))
+            }
+            PreparedColumn::Cell(parts) => {
+                let refs: Vec<&dyn Array> = parts.iter().map(AsRef::as_ref).collect();
+                arrow_select::interleave::interleave(&refs, &sources[lo..hi])
+                    .map_err(|e| read_error(&e))
+            }
         }
     }
 }
 
-/// Builds key and cell output columns in parallel. Each cell job owns its
-/// per-worker chunk arrays and drops them once `interleave` finishes, keeping
-/// concurrent peak memory within `2x` the rendered cell output.
+fn shard_range(total: usize, shards: usize, idx: usize) -> (usize, usize) {
+    let base = total / shards;
+    let rem = total % shards;
+    let lo = idx * base + idx.min(rem);
+    let len = base + usize::from(idx < rem);
+    (lo, lo + len)
+}
+
+fn prepare_output_columns(
+    left_keys: &RecordBatch,
+    key_output_types: &[DataType],
+    cell_columns: CellColumns,
+) -> Result<Vec<PreparedColumn>, TableDiffError> {
+    let mut cols = Vec::with_capacity(key_output_types.len() + 4);
+    for (position, output_type) in key_output_types.iter().enumerate() {
+        let decoded_column = decoded(left_keys.column(position))?;
+        let cast = arrow_cast::cast(&decoded_column, output_type).map_err(|e| read_error(&e))?;
+        cols.push(PreparedColumn::Key(cast));
+    }
+    cols.push(PreparedColumn::Cell(cell_columns.column));
+    cols.push(PreparedColumn::Cell(cell_columns.old_value));
+    cols.push(PreparedColumn::Cell(cell_columns.new_value));
+    cols.push(PreparedColumn::Cell(cell_columns.change));
+    Ok(cols)
+}
+
+fn run_single_sharded_column(
+    col: PreparedColumn,
+    key_take: &UInt32Array,
+    sources: &[(usize, usize)],
+    shards: usize,
+) -> Result<ArrayRef, TableDiffError> {
+    #[cfg(test)]
+    SHARDED_OUTPUT_PASSES.with(|c| c.set(c.get() + 1));
+    let total = sources.len();
+    let parts = std::thread::scope(|scope| {
+        let handles = (0..shards)
+            .map(|shard_idx| {
+                let col_ref = &col;
+                let (lo, hi) = shard_range(total, shards, shard_idx);
+                scope.spawn(move || col_ref.run_shard(key_take, sources, lo, hi))
+            })
+            .collect();
+        join_results(handles)
+    })?;
+    drop(col);
+    let refs: Vec<&dyn Array> = parts.iter().map(AsRef::as_ref).collect();
+    arrow_select::concat::concat(&refs).map_err(|e| read_error(&e))
+}
+
+fn run_unsharded_columns(
+    cols: Vec<(usize, PreparedColumn)>,
+    key_take: &UInt32Array,
+    sources: &[(usize, usize)],
+    threads: usize,
+) -> Result<Vec<(usize, ArrayRef)>, TableDiffError> {
+    let total = sources.len();
+    let workers = worker_count(total, PARALLEL_INTERLEAVE_MIN_ROWS, 1, threads).min(cols.len());
+    if workers <= 1 {
+        return cols
+            .into_iter()
+            .map(|(idx, col)| Ok((idx, col.run_shard(key_take, sources, 0, total)?)))
+            .collect();
+    }
+    let queue = Mutex::new(cols.into_iter());
+    let next_job = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+    let worker = || -> Result<Vec<(usize, ArrayRef)>, TableDiffError> {
+        let mut done = Vec::new();
+        while let Some((idx, col)) = next_job() {
+            done.push((idx, col.run_shard(key_take, sources, 0, total)?));
+        }
+        Ok(done)
+    };
+    let parts = std::thread::scope(|scope| {
+        let handles = (0..workers).map(|_| scope.spawn(worker)).collect();
+        join_results(handles)
+    })?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
+/// Builds key and cell output columns in parallel. Large outputs whose columns
+/// average at most `SHARD_MAX_AVG_BYTES` per row shard each column's
+/// `take`/`interleave` across all workers one column at a time, dropping each
+/// input chunk set before `concat`; bandwidth-heavy outputs run all columns
+/// single-pass in parallel, keeping peak memory within `2x` the output.
 fn build_output_columns(
     left_keys: &RecordBatch,
     key_output_types: &[DataType],
@@ -337,40 +459,21 @@ fn build_output_columns(
     sources: &[(usize, usize)],
     threads: usize,
 ) -> Result<Vec<ArrayRef>, TableDiffError> {
-    let mut jobs: Vec<OutputJob<'_>> = Vec::with_capacity(key_output_types.len() + 4);
-    for (position, output_type) in key_output_types.iter().enumerate() {
-        jobs.push(OutputJob::Key(left_keys.column(position), output_type));
-    }
-    jobs.push(OutputJob::Cell(cell_columns.column));
-    jobs.push(OutputJob::Cell(cell_columns.old_value));
-    jobs.push(OutputJob::Cell(cell_columns.new_value));
-    jobs.push(OutputJob::Cell(cell_columns.change));
-
-    let workers =
-        worker_count(sources.len(), PARALLEL_INTERLEAVE_MIN_ROWS, 1, threads).min(jobs.len());
-    if workers <= 1 {
-        return jobs
+    let cols = prepare_output_columns(left_keys, key_output_types, cell_columns)?;
+    let total = sources.len();
+    let shards = worker_count(total, shard_min_rows(), shard_chunk_rows(), threads);
+    if shards > 1
+        && cols
+            .iter()
+            .all(|col| col.avg_bytes_per_row(total) <= SHARD_MAX_AVG_BYTES)
+    {
+        return cols
             .into_iter()
-            .map(|job| run_output_job(job, key_take, sources))
+            .map(|col| run_single_sharded_column(col, key_take, sources, shards))
             .collect();
     }
-    let queue = Mutex::new(jobs.into_iter().enumerate());
-    let parts = std::thread::scope(|scope| {
-        let handles = (0..workers)
-            .map(|_| {
-                scope.spawn(|| -> Result<Vec<(usize, ArrayRef)>, TableDiffError> {
-                    let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let mut done = Vec::new();
-                    while let Some((idx, job)) = next() {
-                        done.push((idx, run_output_job(job, key_take, sources)?));
-                    }
-                    Ok(done)
-                })
-            })
-            .collect();
-        join_results(handles)
-    })?;
-    let mut ordered: Vec<(usize, ArrayRef)> = parts.into_iter().flatten().collect();
+    let indexed: Vec<(usize, PreparedColumn)> = cols.into_iter().enumerate().collect();
+    let mut ordered = run_unsharded_columns(indexed, key_take, sources, threads)?;
     ordered.sort_unstable_by_key(|&(idx, _)| idx);
     Ok(ordered.into_iter().map(|(_, col)| col).collect())
 }
@@ -416,8 +519,9 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::{
-        CellColumns, Reorder, RowRanks, compute_row_ranks, parallel_sort_by, reorder_output,
-        scatter_cells, worker_count,
+        CellColumnBuilders, CellColumns, Reorder, RowRanks, SHARD_MIN_ROWS_OVERRIDE,
+        SHARDED_OUTPUT_PASSES, compute_row_ranks, parallel_sort_by, reorder_output, scatter_cells,
+        shard_range, worker_count,
     };
 
     #[test]
@@ -514,5 +618,125 @@ mod tests {
         let batch = reorder_output(reorder, &[DataType::Int64], &out_schema, 4).unwrap();
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(batch.schema(), out_schema);
+    }
+
+    fn make_sharded_reorder(
+        key_arr: ArrayRef,
+        key_dt: DataType,
+        out_dt: DataType,
+        cell_width: usize,
+    ) -> (Reorder, Arc<Schema>) {
+        let n = key_arr.len();
+        let key_schema = Arc::new(Schema::new(vec![Field::new("k", key_dt, true)]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", out_dt, true),
+            Field::new("column", DataType::Utf8, false),
+            Field::new("old_value", DataType::Utf8, true),
+            Field::new("new_value", DataType::Utf8, true),
+            Field::new("change", DataType::Utf8, false),
+        ]));
+        let left_keys = RecordBatch::try_new(key_schema, vec![key_arr]).unwrap();
+        let key_renders: Vec<ArrayRef> = vec![Arc::new(StringArray::from(
+            (0..n).map(|i| format!("{:04}", n - i)).collect::<Vec<_>>(),
+        ))];
+        let mut cols = CellColumns::with_capacity(2);
+        let mut chunks = Vec::new();
+        for chunk_idx in 0..2usize {
+            let mut b = CellColumnBuilders::with_capacity(n);
+            let mut gidx = Vec::new();
+            let mut crank = Vec::new();
+            for i in (chunk_idx..n).step_by(2) {
+                let old = (!i.is_multiple_of(3)).then(|| format!("{i:0>cell_width$}"));
+                let new = (!i.is_multiple_of(5)).then(|| format!("{:0>cell_width$}", i + 1));
+                b.push("v", old.as_deref(), new.as_deref(), "value_changed");
+                gidx.push(u32::try_from(i).unwrap());
+                crank.push(0);
+            }
+            chunks.push(cols.push_chunk(b.finish(gidx, crank)));
+        }
+        let reorder = Reorder {
+            key_renders,
+            chunks,
+            total_cells: n,
+            cell_columns: cols,
+            left_keys,
+        };
+        (reorder, out_schema)
+    }
+
+    #[test]
+    fn sharded_output_matches_unsharded_across_key_types_and_width_gate() {
+        for (total, shards) in [(10, 3), (17, 4), (32, 8), (5, 5)] {
+            let mut covered = 0usize;
+            for idx in 0..shards {
+                let (lo, hi) = shard_range(total, shards, idx);
+                assert_eq!(lo, covered);
+                assert!(hi > lo);
+                covered = hi;
+            }
+            assert_eq!(covered, total);
+        }
+
+        let n = 19usize;
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let dict_raw: ArrayRef = Arc::new(StringArray::from(
+            (0..n).map(|i| format!("d{i}")).collect::<Vec<_>>(),
+        ));
+        let key_cases: Vec<(ArrayRef, DataType, DataType)> = vec![
+            (
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| i64::try_from(i).unwrap())
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Int64,
+                DataType::Int64,
+            ),
+            (
+                Arc::new(arrow_array::StringViewArray::from(
+                    (0..n).map(|i| format!("sv{i}")).collect::<Vec<_>>(),
+                )),
+                DataType::Utf8View,
+                DataType::Utf8View,
+            ),
+            (
+                arrow_cast::cast(&dict_raw, &dict_dt).unwrap(),
+                dict_dt,
+                DataType::Utf8,
+            ),
+        ];
+
+        SHARD_MIN_ROWS_OVERRIDE.with(|g| g.set(Some(2)));
+        for (key_arr, in_dt, out_dt) in key_cases {
+            let (r_seq, out_schema) =
+                make_sharded_reorder(key_arr.clone(), in_dt.clone(), out_dt.clone(), 6);
+            let seq = reorder_output(r_seq, std::slice::from_ref(&out_dt), &out_schema, 1).unwrap();
+            for threads in [2usize, 4, 8] {
+                let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
+                let (r_par, _) =
+                    make_sharded_reorder(key_arr.clone(), in_dt.clone(), out_dt.clone(), 6);
+                let par =
+                    reorder_output(r_par, std::slice::from_ref(&out_dt), &out_schema, threads)
+                        .unwrap();
+                assert_eq!(SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get), before + 5);
+                assert_eq!(par, seq);
+            }
+        }
+
+        // Bandwidth-heavy cells (> SHARD_MAX_AVG_BYTES) stay single-pass unsharded.
+        let wide_key: ArrayRef = Arc::new(Int64Array::from(
+            (0..n)
+                .map(|i| i64::try_from(i).unwrap())
+                .collect::<Vec<_>>(),
+        ));
+        let (r_seq, out_schema) =
+            make_sharded_reorder(wide_key.clone(), DataType::Int64, DataType::Int64, 256);
+        let seq = reorder_output(r_seq, &[DataType::Int64], &out_schema, 1).unwrap();
+        let before = SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get);
+        let (r_par, _) = make_sharded_reorder(wide_key, DataType::Int64, DataType::Int64, 256);
+        let par = reorder_output(r_par, &[DataType::Int64], &out_schema, 4).unwrap();
+        SHARD_MIN_ROWS_OVERRIDE.with(|g| g.set(None));
+        assert_eq!(SHARDED_OUTPUT_PASSES.with(std::cell::Cell::get), before);
+        assert_eq!(par, seq);
     }
 }

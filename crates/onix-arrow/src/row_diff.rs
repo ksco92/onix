@@ -25,8 +25,8 @@ use arrow_array::types::{
     UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, RecordBatchReader,
-    StringArray, UInt32Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, PrimitiveArray,
+    RecordBatch, RecordBatchReader, StringArray, StringViewArray, UInt32Array,
 };
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, i256};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -2099,12 +2099,24 @@ fn write_duration(raw: i64, unit: TimeUnit, out: &mut String) {
     out.push('S');
 }
 
-/// One side's cell renderer: the Arrow formatter for most types, or a
-/// dependency-free [`write_duration`] for a `Duration` column (which the
-/// formatter can render as a `<invalid>` sentinel).
+/// One side's cell renderer: direct typed accessors for strings, booleans, and
+/// integer primitives, [`write_duration`] for `Duration` (which the formatter
+/// can render as `<invalid>`), and `ArrayFormatter` for all other types.
 pub(crate) enum SideRenderer<'a> {
-    Formatter(ArrayFormatter<'a>),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Bool(&'a BooleanArray),
+    Int8(&'a PrimitiveArray<Int8Type>),
+    Int16(&'a PrimitiveArray<Int16Type>),
+    Int32(&'a PrimitiveArray<Int32Type>),
+    Int64(&'a PrimitiveArray<Int64Type>),
+    UInt8(&'a PrimitiveArray<UInt8Type>),
+    UInt16(&'a PrimitiveArray<UInt16Type>),
+    UInt32(&'a PrimitiveArray<UInt32Type>),
+    UInt64(&'a PrimitiveArray<UInt64Type>),
     Duration(&'a ArrayRef, TimeUnit),
+    Formatter(ArrayFormatter<'a>),
 }
 
 impl<'a> SideRenderer<'a> {
@@ -2112,27 +2124,86 @@ impl<'a> SideRenderer<'a> {
         array: &'a ArrayRef,
         opts: &'a FormatOptions<'a>,
     ) -> Result<Self, TableDiffError> {
-        if let DataType::Duration(unit) = array.data_type() {
-            Ok(SideRenderer::Duration(array, *unit))
-        } else {
-            let formatter = ArrayFormatter::try_new(array, opts).map_err(|e| read_error(&e))?;
-            Ok(SideRenderer::Formatter(formatter))
+        Ok(match array.data_type() {
+            DataType::Utf8 => SideRenderer::Utf8(array.as_string::<i32>()),
+            DataType::LargeUtf8 => SideRenderer::LargeUtf8(array.as_string::<i64>()),
+            DataType::Utf8View => SideRenderer::Utf8View(array.as_string_view()),
+            DataType::Boolean => SideRenderer::Bool(array.as_boolean()),
+            DataType::Int8 => SideRenderer::Int8(array.as_primitive::<Int8Type>()),
+            DataType::Int16 => SideRenderer::Int16(array.as_primitive::<Int16Type>()),
+            DataType::Int32 => SideRenderer::Int32(array.as_primitive::<Int32Type>()),
+            DataType::Int64 => SideRenderer::Int64(array.as_primitive::<Int64Type>()),
+            DataType::UInt8 => SideRenderer::UInt8(array.as_primitive::<UInt8Type>()),
+            DataType::UInt16 => SideRenderer::UInt16(array.as_primitive::<UInt16Type>()),
+            DataType::UInt32 => SideRenderer::UInt32(array.as_primitive::<UInt32Type>()),
+            DataType::UInt64 => SideRenderer::UInt64(array.as_primitive::<UInt64Type>()),
+            DataType::Duration(unit) => SideRenderer::Duration(array, *unit),
+            _ => {
+                let formatter = ArrayFormatter::try_new(array, opts).map_err(|e| read_error(&e))?;
+                SideRenderer::Formatter(formatter)
+            }
+        })
+    }
+
+    /// Borrowed cell text when the array already holds UTF-8 or a boolean
+    /// literal, avoiding a copy into a scratch buffer.
+    fn direct_str(&self, row: usize) -> Option<&'a str> {
+        match self {
+            SideRenderer::Utf8(a) => Some(a.value(row)),
+            SideRenderer::LargeUtf8(a) => Some(a.value(row)),
+            SideRenderer::Utf8View(a) => Some(a.value(row)),
+            SideRenderer::Bool(a) => Some(if a.value(row) { "true" } else { "false" }),
+            _ => None,
         }
     }
 
     pub(crate) fn render(&self, row: usize, column: &str) -> Result<String, TableDiffError> {
+        if let Some(s) = self.direct_str(row) {
+            return Ok(s.to_owned());
+        }
         let mut out = String::new();
         self.render_into(row, column, &mut out)?;
         Ok(out)
     }
 
-    fn render_into(
+    pub(crate) fn render_into(
         &self,
         row: usize,
         column: &str,
         out: &mut String,
     ) -> Result<(), TableDiffError> {
         match self {
+            SideRenderer::Utf8(a) => out.push_str(a.value(row)),
+            SideRenderer::LargeUtf8(a) => out.push_str(a.value(row)),
+            SideRenderer::Utf8View(a) => out.push_str(a.value(row)),
+            SideRenderer::Bool(a) => out.push_str(if a.value(row) { "true" } else { "false" }),
+            SideRenderer::Int8(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::Int16(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::Int32(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::Int64(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::UInt8(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::UInt16(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::UInt32(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::UInt64(a) => {
+                let _ = write!(out, "{}", a.value(row));
+            }
+            SideRenderer::Duration(array, unit) => {
+                write_duration(duration_value(array, *unit, row), *unit, out);
+            }
             SideRenderer::Formatter(formatter) => {
                 // Uses `ValueFormatter::write`, never `Display` (which writes
                 // `ERROR: …` on an out-of-range temporal value).
@@ -2142,13 +2213,10 @@ impl<'a> SideRenderer<'a> {
                     .map_err(|e| TableDiffError::Render {
                         column: column.to_string(),
                         message: e.to_string(),
-                    })
-            }
-            SideRenderer::Duration(array, unit) => {
-                write_duration(duration_value(array, *unit, row), *unit, out);
-                Ok(())
+                    })?;
             }
         }
+        Ok(())
     }
 }
 
@@ -3698,16 +3766,24 @@ fn emit_partition(
         .collect())
 }
 
-pub(crate) fn render_side<'a>(
+pub(crate) fn render_side<'a, 'b>(
     is_null: bool,
-    renderer: &SideRenderer<'_>,
+    renderer: &SideRenderer<'a>,
     row: usize,
     column: &str,
     suffix: &str,
-    buf: &'a mut String,
-) -> Result<Option<&'a str>, TableDiffError> {
+    buf: &'b mut String,
+) -> Result<Option<&'b str>, TableDiffError>
+where
+    'a: 'b,
+{
     if is_null {
         return Ok(None);
+    }
+    if suffix.is_empty()
+        && let Some(s) = renderer.direct_str(row)
+    {
+        return Ok(Some(s));
     }
     buf.clear();
     renderer.render_into(row, column, buf)?;
@@ -3806,6 +3882,8 @@ fn render_key_range(
     for row in range {
         if cell_is_null(decoded_column, row) {
             builder.append_null();
+        } else if let Some(s) = renderer.direct_str(row) {
+            builder.append_value(s);
         } else {
             buf.clear();
             renderer.render_into(row, column_name, &mut buf)?;
@@ -9007,6 +9085,7 @@ mod fused_tests {
         let rows = 5_000usize;
         let sch = Arc::new(Schema::new(vec![
             Field::new("k_int", DataType::Int64, true),
+            Field::new("k_str", DataType::Utf8, true),
             Field::new(
                 "k_dur",
                 DataType::Duration(arrow_schema::TimeUnit::Millisecond),
@@ -9016,13 +9095,97 @@ mod fused_tests {
         let ints: Int64Array = (0..rows)
             .map(|i| (!i.is_multiple_of(13)).then(|| i64::try_from(i).unwrap()))
             .collect();
+        let strs: StringArray = (0..rows)
+            .map(|i| (!i.is_multiple_of(11)).then(|| format!("k{i}")))
+            .collect();
         let durs: arrow_array::DurationMillisecondArray = (0..rows)
             .map(|i| (!i.is_multiple_of(17)).then(|| i64::try_from(i).unwrap() * 250 - 500))
             .collect();
-        let batch = RecordBatch::try_new(sch, vec![Arc::new(ints), Arc::new(durs)]).unwrap();
-        let seq = super::render_key_arrays(&batch, 2, 1).unwrap();
-        let par = super::render_key_arrays(&batch, 2, 4).unwrap();
+        let batch = RecordBatch::try_new(sch, vec![Arc::new(ints), Arc::new(strs), Arc::new(durs)])
+            .unwrap();
+        let seq = super::render_key_arrays(&batch, 3, 1).unwrap();
+        let par = super::render_key_arrays(&batch, 3, 4).unwrap();
         assert_eq!(par, seq);
+    }
+
+    #[test]
+    fn side_renderer_direct_types_match_arrow_cast_byte_for_byte() {
+        let strs = vec![
+            Some(""),
+            Some("hello"),
+            Some("café🦀"),
+            Some("a\0b"),
+            None,
+            Some("long string exceeding view inline twelve bytes"),
+        ];
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let utf8: ArrayRef = Arc::new(StringArray::from(strs.clone()));
+        let arrays: Vec<ArrayRef> = vec![
+            utf8.clone(),
+            utf8.slice(1, 4),
+            Arc::new(arrow_array::LargeStringArray::from(strs.clone())),
+            Arc::new(arrow_array::StringViewArray::from(strs)),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            Arc::new(arrow_array::Int8Array::from(vec![
+                Some(i8::MIN),
+                Some(-1),
+                Some(0),
+                Some(i8::MAX),
+                None,
+            ])),
+            Arc::new(arrow_array::Int16Array::from(vec![
+                Some(i16::MIN),
+                Some(0),
+                Some(i16::MAX),
+            ])),
+            Arc::new(arrow_array::Int32Array::from(vec![
+                Some(i32::MIN),
+                Some(-42),
+                Some(i32::MAX),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(i64::MIN),
+                Some(0),
+                Some(i64::MAX),
+            ])),
+            Arc::new(arrow_array::UInt8Array::from(vec![Some(0), Some(u8::MAX)])),
+            Arc::new(arrow_array::UInt16Array::from(vec![
+                Some(0),
+                Some(u16::MAX),
+            ])),
+            Arc::new(arrow_array::UInt32Array::from(vec![
+                Some(0),
+                Some(u32::MAX),
+            ])),
+            Arc::new(arrow_array::UInt64Array::from(vec![
+                Some(0),
+                Some(u64::MAX),
+            ])),
+            arrow_cast::cast(&utf8, &dict_dt).unwrap(),
+        ];
+        let opts = arrow_cast::display::FormatOptions::default();
+        let mut buf = String::new();
+        for array in &arrays {
+            let renderer = super::SideRenderer::new(array, &opts).unwrap();
+            let formatter = arrow_cast::display::ArrayFormatter::try_new(array, &opts).unwrap();
+            for row in 0..array.len() {
+                if array.is_null(row) {
+                    assert_eq!(
+                        super::render_side(true, &renderer, row, "c", "", &mut buf).unwrap(),
+                        None
+                    );
+                    continue;
+                }
+                let mut expected = String::new();
+                formatter.value(row).write(&mut expected).unwrap();
+                assert_eq!(renderer.render(row, "c").unwrap(), expected);
+                let direct = super::render_side(false, &renderer, row, "c", "", &mut buf).unwrap();
+                assert_eq!(direct, Some(expected.as_str()));
+                let suffixed =
+                    super::render_side(false, &renderer, row, "c", "[tag]", &mut buf).unwrap();
+                assert_eq!(suffixed, Some(format!("{expected}[tag]").as_str()));
+            }
+        }
     }
 
     #[test]
