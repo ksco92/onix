@@ -204,6 +204,36 @@ shape.
 
 Measured on `deepdiff-rs` 0.14.0, 2026-09-24, 18 threads.
 
+### 1M fixtures and proxy shapes (0.19.0, 18 threads)
+
+Measured on `deepdiff-rs` 0.19.0 (columnar worker emission, concurrent partition read-back, parallel key rendering, parallel row-rank sort + counting scatter, and parallel output assembly), single run per shape after warm-up:
+
+| Pass | `narrow` 1M (file) | `wide` 1M (file) | `linear` 1M (gen) | `manycols` 1M (gen) |
+| --- | --- | --- | --- | --- |
+| set-up | 0.000 (256) | 0.000 (1157) | 0.000 (142) | 0.000 (5663) |
+| hash and classify | 0.044 (262) | 0.188 (1230) | 0.018 (149) | 0.670 (5715) |
+| — spool decode (reader.next) | 0.027 | 0.093 | 0.002 | 0.390 |
+| — index left keys | 0.002 | 0.001 | 0.001 | 0.001 |
+| — spill route (take + cast), summed over threads | 0.001 | 0.113 | 0.000 | 0.453 |
+| — spill write, summed over threads | 0.001 | 0.024 | 0.000 | 0.145 |
+| — classify | 0.003 | 0.003 | 0.002 | 0.002 |
+| materialize and cell spill (left re-read) | 0.016 (262) | 0.091 (1247) | 0.005 (149) | 0.476 (5723) |
+| — spool decode (reader.next) | 0.013 | 0.041 | 0.001 | 0.264 |
+| — spill route (take + cast), summed over threads | 0.001 | 0.098 | 0.000 | 0.350 |
+| — spill write, summed over threads | 0.001 | 0.022 | 0.000 | 0.150 |
+| materialize added (right candidates) | 0.000 (262) | 0.000 (1247) | 0.000 (149) | 0.000 (5663) |
+| cell: render sort keys | 0.000 (262) | 0.002 (1252) | 0.000 (149) | 0.002 (5669) |
+| cell: partition read-back and render | 0.008 (262) | 0.077 (1255) | 0.004 (149) | 0.230 (5669) |
+| — cell: partition read-back | 0.001 | 0.023 | 0.001 | 0.180 |
+| — cell: changed mask, summed over threads | 0.003 | 0.278 | 0.000 | 0.332 |
+| — cell: compare and render | 0.007 | 0.054 | 0.003 | 0.050 |
+| cell: sort and interleave | 0.001 (262) | 0.040 (1286) | 0.001 (149) | 0.037 (5834) |
+| passes sum | 0.070 | 0.398 | 0.027 | 1.415 |
+| net wall | 0.072 | 0.417 | 0.029 | 1.469 |
+| residual | 0.003 (3.7%) | 0.019 (4.5%) | 0.002 (5.7%) | 0.054 (3.7%) |
+| total wall (uninstrumented run) | 0.073 | 0.473 | 0.031 | 1.509 |
+| spool write | — | — | 0.004 | 0.597 |
+
 ## Memory
 
 ### Peak RSS by shape
@@ -316,7 +346,7 @@ Measured on `deepdiff-rs` 0.17.0, 2026-10-08, 2, 18 and 64 threads.
 ### Cell-pass memory
 
 The peak has a spill term and an output term; the mechanism is in `docs/design/row-diff.md` and
-`reorder_into`'s doc in `crates/onix-arrow/src/row_diff.rs`.
+`build_output_columns`'s doc in `crates/onix-arrow/src/cell_reorder.rs`.
 
 `row_diff_rss`'s `wide` shape (output-dominated) at 18 threads:
 
