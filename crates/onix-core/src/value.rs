@@ -561,6 +561,63 @@ fn push_escaped_run(run: &str, out: &mut String) {
     out.push_str(&quoted[1..quoted.len() - 1]);
 }
 
+pub(crate) enum ValueChildren<'a> {
+    Scalar,
+    Slice(std::slice::Iter<'a, Value>),
+    Object(std::slice::Iter<'a, (ObjectKey, Value)>),
+}
+
+impl ValueChildren<'_> {
+    pub(crate) fn is_container(&self) -> bool {
+        !matches!(self, Self::Scalar)
+    }
+}
+
+impl<'a> Iterator for ValueChildren<'a> {
+    type Item = &'a Value;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Scalar => None,
+            Self::Slice(iter) => iter.next(),
+            Self::Object(iter) => iter.next().map(|(_, value)| value),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for ValueChildren<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Scalar => 0,
+            Self::Slice(iter) => iter.len(),
+            Self::Object(iter) => iter.len(),
+        }
+    }
+}
+
+impl Value {
+    pub(crate) fn children(&self) -> ValueChildren<'_> {
+        match self {
+            Self::Array(items) | Self::Tuple(items) => ValueChildren::Slice(items.iter()),
+            Self::Set(items) | Self::FrozenSet(items) => ValueChildren::Slice(items.iter()),
+            Self::Object(map) => ValueChildren::Object(map.entries.iter()),
+            Self::Null
+            | Self::Bool(_)
+            | Self::Number(_)
+            | Self::Str(_)
+            | Self::DateTime(_)
+            | Self::Date(_)
+            | Self::Time(_)
+            | Self::TimeDelta(_) => ValueChildren::Scalar,
+        }
+    }
+}
+
 impl From<serde_json::Value> for Value {
     /// Converts into a compact [`Value`], interning object keys across the whole tree.
     fn from(value: serde_json::Value) -> Self {

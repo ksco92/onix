@@ -19,9 +19,9 @@ pub(crate) use memo::IgnoreOrderMemo;
 #[path = "tests.rs"]
 mod tests;
 
-use crate::diff::{DiffOptions, check_traversal_depth, diff_at, scoped};
+use crate::diff::{DiffOptions, check_traversal_depth, diff_at, max_depth_error, scoped};
 use crate::error::Error;
-use crate::path::{PathSegment, render_path};
+use crate::path::PathSegment;
 use crate::report::Report;
 use crate::value::Value;
 
@@ -260,10 +260,11 @@ enum DepthFrame<'a> {
     Exit(&'a Value, usize),
 }
 
-fn max_depth_error(path: &[PathSegment], max_depth: usize) -> Error {
-    Error::MaxDepthExceeded {
-        path: render_path(path).to_string(),
-        max_depth,
+fn note_if_token(value: &Value, memo: &IgnoreOrderMemo) {
+    if let Value::Object(map) = value
+        && map.token_identity().is_some()
+    {
+        memo.mark_token_seen();
     }
 }
 
@@ -278,9 +279,11 @@ fn check_value_depth_cached(
     memo: &IgnoreOrderMemo,
 ) -> Result<(), Error> {
     let limit = max_depth.saturating_sub(depth);
-    let Some(root_children) = container_child_count(value, memo) else {
+    note_if_token(value, memo);
+    let root_children = value.children();
+    if !root_children.is_container() {
         return Ok(());
-    };
+    }
     if let Some(height) = memo.cached_height(value) {
         return if height > limit {
             Err(max_depth_error(path, max_depth))
@@ -288,7 +291,7 @@ fn check_value_depth_cached(
             Ok(())
         };
     }
-    if root_children == 0 {
+    if root_children.len() == 0 {
         memo.cache_height(value, 0);
         return Ok(());
     }
@@ -297,94 +300,43 @@ fn check_value_depth_cached(
     let mut heights: Vec<usize> = Vec::new();
 
     while let Some(frame) = stack.pop() {
-        match frame {
-            DepthFrame::Enter(node, rel_depth) => {
-                let Some(child_count) = container_child_count(node, memo) else {
-                    heights.push(0);
-                    continue;
-                };
-                if let Some(height) = memo.cached_height(node) {
-                    if rel_depth.saturating_add(height) > limit {
-                        return Err(max_depth_error(path, max_depth));
-                    }
-                    heights.push(height);
-                    continue;
-                }
-                #[cfg(test)]
-                memo.record_node_walk();
-                if child_count == 0 {
-                    memo.cache_height(node, 0);
-                    heights.push(0);
-                    continue;
-                }
-                if rel_depth >= limit {
-                    return Err(max_depth_error(path, max_depth));
-                }
-                stack.push(DepthFrame::Exit(node, child_count));
-                push_depth_children(node, rel_depth + 1, &mut stack);
-            }
-            DepthFrame::Exit(node, child_count) => {
-                let start = heights.len() - child_count;
-                let height = 1 + heights.drain(start..).max().unwrap_or(0);
-                memo.cache_height(node, height);
-                heights.push(height);
-            }
+        let DepthFrame::Enter(node, rel_depth) = frame else {
+            let DepthFrame::Exit(node, child_count) = frame else {
+                unreachable!()
+            };
+            let start = heights.len() - child_count;
+            let height = 1 + heights.drain(start..).max().unwrap_or(0);
+            memo.cache_height(node, height);
+            heights.push(height);
+            continue;
+        };
+        note_if_token(node, memo);
+        let children = node.children();
+        if !children.is_container() {
+            heights.push(0);
+            continue;
         }
+        if let Some(height) = memo.cached_height(node) {
+            if rel_depth.saturating_add(height) > limit {
+                return Err(max_depth_error(path, max_depth));
+            }
+            heights.push(height);
+            continue;
+        }
+        #[cfg(test)]
+        memo.record_node_walk();
+        let child_count = children.len();
+        if child_count == 0 {
+            memo.cache_height(node, 0);
+            heights.push(0);
+            continue;
+        }
+        if rel_depth >= limit {
+            return Err(max_depth_error(path, max_depth));
+        }
+        stack.push(DepthFrame::Exit(node, child_count));
+        stack.extend(children.map(|item| DepthFrame::Enter(item, rel_depth + 1)));
     }
 
     Ok(())
-}
-
-fn container_child_count(value: &Value, memo: &IgnoreOrderMemo) -> Option<usize> {
-    match value {
-        Value::Array(items) | Value::Tuple(items) => Some(items.len()),
-        Value::Set(items) | Value::FrozenSet(items) => Some(items.len()),
-        Value::Object(map) => {
-            if map.token_identity().is_some() {
-                memo.mark_token_seen();
-            }
-            Some(map.len())
-        }
-        Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::Str(_)
-        | Value::DateTime(_)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::TimeDelta(_) => None,
-    }
-}
-
-fn push_depth_children<'a>(value: &'a Value, child_depth: usize, stack: &mut Vec<DepthFrame<'a>>) {
-    match value {
-        Value::Array(items) | Value::Tuple(items) => {
-            stack.extend(
-                items
-                    .iter()
-                    .map(|item| DepthFrame::Enter(item, child_depth)),
-            );
-        }
-        Value::Set(items) | Value::FrozenSet(items) => {
-            stack.extend(
-                items
-                    .iter()
-                    .map(|item| DepthFrame::Enter(item, child_depth)),
-            );
-        }
-        Value::Object(map) => {
-            stack.extend(
-                map.values()
-                    .map(|item| DepthFrame::Enter(item, child_depth)),
-            );
-        }
-        Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::Str(_)
-        | Value::DateTime(_)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::TimeDelta(_) => {}
-    }
 }

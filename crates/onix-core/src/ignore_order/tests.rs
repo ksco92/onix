@@ -793,7 +793,7 @@ fn count_object_diff_leaves_below_threshold_collapses_to_a_wholesale_new_value()
     let a = json!({"a": 1, "c": 2}).as_object().unwrap().clone();
     let b = json!({"b": 1, "d": 2}).as_object().unwrap().clone();
     // union={a,b,c,d}=4, intersect={}=0, ratio=0 < 0.33 -> collapses to
-    // item_length_of_map(b) = item_length(1) + item_length(2) = 2.
+    // item_length_of_map_with(b) = item_length(1) + item_length(2) = 2.
     assert_eq!(count_object_diff_leaves(&a, &b, 0, &opts), 2);
 }
 
@@ -801,7 +801,7 @@ fn count_object_diff_leaves_below_threshold_collapses_to_a_wholesale_new_value()
 fn count_object_diff_leaves_ratio_uses_division_not_multiplication() {
     let opts = DiffOptions::default();
     // intersect=1 ("shared"), union=4 -> ratio 1/4=0.25 < 0.33 (collapses):
-    // item_length_of_map(b) = item_length(9) + item_length(3) + item_length(4) = 3.
+    // item_length_of_map_with(b) = item_length(9) + item_length(3) + item_length(4) = 3.
     let a = json!({"shared": 1, "x": 2}).as_object().unwrap().clone();
     let b = json!({"shared": 9, "y": 3, "z": 4})
         .as_object()
@@ -832,7 +832,7 @@ fn count_object_diff_leaves_ratio_at_exactly_the_threshold_does_not_collapse() {
 
     // No collapse -> every shared key recurses (all equal, 0 each) and
     // every `a`-only key is a removed leaf (item_length(2) = 1 each,
-    // 67 of them) = 67, not item_length_of_map(b) = 33 (all `1`s).
+    // 67 of them) = 67, not item_length_of_map_with(b) = 33 (all `1`s).
     assert_eq!(
         count_object_diff_leaves(&a, &b, 0, &DiffOptions::default()),
         67
@@ -910,7 +910,7 @@ fn count_object_diff_leaves_at_or_above_threshold_recurses_normally() {
     let a = json!({"a": 1, "b": 2}).as_object().unwrap().clone();
     let b = json!({"a": 1, "b": 3}).as_object().unwrap().clone();
     // Shared "a" equal (0) + shared "b" differs (1) = 1, not
-    // item_length_of_map(b) = 1 + 3 = 4.
+    // item_length_of_map_with(b) = 1 + 3 = 4.
     assert_eq!(count_object_diff_leaves(&a, &b, 0, &opts), 1);
 }
 
@@ -921,7 +921,7 @@ fn count_object_diff_leaves_union_len_one_never_collapses() {
     // the (zero) intersection.
     let a = json!({"a": 1}).as_object().unwrap().clone();
     let b = serde_json::Map::new();
-    // Removed-only "a": item_length(1) = 1, not item_length_of_map({}) = 0.
+    // Removed-only "a": item_length(1) = 1, not item_length_of_map_with({}) = 0.
     assert_eq!(count_object_diff_leaves(&a, &b, 0, &opts), 1);
 }
 
@@ -3115,7 +3115,7 @@ proptest! {
 
 /// The distance memo's two caching conditions are each pinned: a scalar-only
 /// `ignore_order` diff caches nothing (scalar distances never recurse, so
-/// `is_container` gates them out), and a `disabled()` memo caches nothing
+/// `is_container_key` gates them out), and a `disabled()` memo caches nothing
 /// regardless of shape (so the with/without differential tests exercise the
 /// uncached path).
 #[test]
@@ -4469,20 +4469,14 @@ fn may_resolve_tokens_uses_report_free_path_without_tokens_and_falls_back_with_t
 
 #[test]
 fn pinned_nodes_guard_and_depth_edges_are_exact() {
-    // 1. Nested PinnedNodesGuard keeps node_cache active until the outer guard exits.
     let mut noop = |_: &str| None;
     let resolver_memo = IgnoreOrderMemo::with_resolver(&mut noop);
     assert!(resolver_memo.may_resolve_tokens());
     resolver_memo.with_pinned_nodes(true, || {
         assert!(!resolver_memo.may_resolve_tokens());
-        resolver_memo.with_pinned_nodes(true, || {
-            assert!(!resolver_memo.may_resolve_tokens());
-        });
-        assert!(!resolver_memo.may_resolve_tokens());
     });
     assert!(resolver_memo.may_resolve_tokens());
 
-    // 2. check_value_depth_cached enforces exact height == limit and cached-child limits.
     let depth_memo = IgnoreOrderMemo::new();
     depth_memo.with_pinned_nodes(true, || {
         let child = carr(vec![carr(vec![cv(&json!(1))])]); // height = 2
@@ -4505,7 +4499,6 @@ fn pinned_nodes_guard_and_depth_edges_are_exact() {
         );
     });
 
-    // 3. count_ignore_order_array_diff_leaves checks depth + 1 on both a and b sides.
     let deep_item = carr(vec![cv(&json!(1))]);
     let shallow_item = cv(&json!(1));
     let opts_d1 = DiffOptions {
@@ -4536,12 +4529,10 @@ fn pinned_nodes_guard_and_depth_edges_are_exact() {
 }
 
 #[test]
-fn dist_id_type_edges_and_disabled_memo_are_exact() {
+fn dist_id_type_edges_and_container_key_are_exact() {
     use crate::value::{Object, ObjectKind, ObjectLengths, SetItems, Typed};
     use std::sync::Arc;
 
-    // 1. DistId distinguishes Typed class names, SetItems type names, Object class_identity & class_attributes,
-    //    and reuses cached child DistId without re-walking when !is_key.
     let memo = IgnoreOrderMemo::new();
     let plain_list = CValue::Array(Typed::new(vec![cv(&json!(1))].into_boxed_slice()));
     let sub_list = CValue::Array(Typed::with_class_name(
@@ -4603,18 +4594,8 @@ fn dist_id_type_edges_and_disabled_memo_are_exact() {
         assert_eq!(walk_memo.node_walk_count() - before, 1);
     });
 
-    // 5. is_container_key separates scalars from containers, and disabled memo stores zero cache entries.
     assert!(!memo.is_container_key(super::hash::item_key_id(&cv(&json!(1)), &memo)));
     assert!(memo.is_container_key(super::hash::item_key_id(&cv(&json!([1])), &memo)));
-    let disabled = IgnoreOrderMemo::disabled();
-    let a = cv(&json!([["pad", [1, 2]]]));
-    let b = cv(&json!([["pad", [1, 3]]]));
-    let opts = DiffOptions {
-        ignore_order: true,
-        max_depth: 64,
-    };
-    let _ = crate::diff::diff_with_options_memo(&a, &b, &opts, &disabled).unwrap();
-    assert_eq!(disabled.cache_len(), 0);
 }
 
 #[test]

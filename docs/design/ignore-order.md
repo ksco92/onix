@@ -8,7 +8,7 @@ position, for one list level (`a` = old, `b` = new).
 Each item reduces to a canonical equivalence key: type-tagged scalars,
 order/count-insensitive nested containers, a custom object by class
 name plus its attributes, and an unconvertible value or class
-attribute by object identity (`keyed`). Each list keeps only its
+attribute by object identity (`item_key_id`). Each list keeps only its
 distinct keys, first-occurrence order; a repeated value's other
 occurrences are invisible in the output, and a matched key is never
 revisited.
@@ -33,23 +33,11 @@ between two values, never an equality check.
 
 ## Distance memo
 
-Container candidate-pair distances (and their `count_diff_leaves` leaf counts)
-are cached for the whole diff, keyed by each side's hash-consed structural
-identity (`DistId`), bounding a subtree pair's own trial diff to one
-computation regardless of how many candidates embed it. Each `DistId` interns
-one container level at a time (`DistNode`) without cloning `Value`s: two
-structurally equal subtrees at different addresses share one `DistId` and hit
-the cache, while `NaN` leaves receive fresh unique ids so `NaN != NaN` holds.
-List equivalence keys are similarly hash-consed into `ItemKeyId`s so list
-tables and pairing sets hash and compare in `O(1)`.
-
-While `diff_with_options_memo` runs with `ignore_order=true`, both root
-`Value` trees and every cached `Resolution` in `IgnoreOrderMemo` stay pinned
-for the entire call; a scoped per-node address cache (`node_cache`, cleared on
-return or unwind) records each container's subtree height, `rough_length`,
-`item_length`, `ItemKeyId`, and `DistId` so no walk repeats across nesting
-levels. Outside that scope the address cache is inactive, so direct calls on
-temporary values never alias stale stack or heap addresses.
+Candidate-pair distances and leaf counts are cached by hash-consed
+structural id (`DistId`, fresh ids for `NaN` so `NaN != NaN`), list
+keys hash-cons into `ItemKeyId`s, and a scoped `node_cache` caches
+per-node height, lengths, and ids while roots stay pinned (see
+`IgnoreOrderMemo` and `fxhash.rs`).
 
 A failed trial raises and caches nothing. The key is content only, so
 a hit also answers a deeper occurrence of the pair whose own trial
@@ -84,21 +72,17 @@ its own index.
 
 ## Bounds
 
-Pairing is `O(N²)` in unpaired elements per list level, with no
-`max_passes`/`max_diffs` cutoff. Hash-consing (`ItemKeyId`/`DistId`),
-the scoped per-node cache, and the `Report`-free trial leaf counter
-(`count_ignore_order_array_diff_leaves`, reusing memoized container
-leaf counts) bound per-node work to a constant number of visits across
-all nesting levels: an unbranched depth-`D` chain or constant-width
-branching comb runs in `O(D)` time and `O(D)` memory rather than
-repeating subtree walks per level.
+Pairing is `O(N²)` per list level with no `max_passes`/`max_diffs`
+cutoff. Without deferred or cycle tokens, hash-consing, `node_cache`,
+and `count_ignore_order_array_diff_leaves` run depth-`D` chains and
+constant-width combs in `O(D)` time and memory; when
+`may_resolve_tokens()` is true, trials fall back to `array_diff`
+(`O(D²)` time).
 
 ## Depth safety
 
-Item hashing and the distance fallback recurse natively, unlike the
-rest of this crate's traversal; every item is validated iteratively
-against the shared depth budget (`check_value_depth_cached`) before
-hashing, and `dist_id` walks iteratively so key interning is stack-safe
-at any depth. The distance fallback's nested-array trial runs at the
-depth and under the `max_depth` the pair's own diff gets (see
-`rough_distance`'s doc).
+Item hashing and the distance fallback recurse natively behind an
+iterative depth check (`check_value_depth_cached`), and `dist_id`
+walks iteratively so `DistId` interning is stack-safe at any depth.
+Nested-array trials share the pair's depth budget (see
+`rough_distance`).

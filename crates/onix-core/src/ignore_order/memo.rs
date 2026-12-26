@@ -73,18 +73,13 @@ struct NodeEntry {
     dist_id: Option<DistId>,
 }
 
-/// Resets `IgnoreOrderMemo::node_cache` to `None` when a pinned-node scope
-/// exits, even on unwind.
 struct PinnedNodesGuard<'a, 'r> {
     memo: &'a IgnoreOrderMemo<'r>,
-    was_active: bool,
 }
 
 impl Drop for PinnedNodesGuard<'_, '_> {
     fn drop(&mut self) {
-        if !self.was_active {
-            *self.memo.node_cache.borrow_mut() = None;
-        }
+        *self.memo.node_cache.borrow_mut() = None;
     }
 }
 
@@ -188,18 +183,8 @@ impl<'r> IgnoreOrderMemo<'r> {
         if !active {
             return f();
         }
-        let was_active = {
-            let mut cache = self.node_cache.borrow_mut();
-            let already = cache.is_some();
-            if !already {
-                *cache = Some(HashMap::default());
-            }
-            already
-        };
-        let _guard = PinnedNodesGuard {
-            memo: self,
-            was_active,
-        };
+        *self.node_cache.borrow_mut() = Some(HashMap::default());
+        let _guard = PinnedNodesGuard { memo: self };
         f()
     }
 
@@ -436,6 +421,25 @@ impl<'r> IgnoreOrderMemo<'r> {
         self.intern_item_key(node)
     }
 
+    fn get_or_insert_tuple<T>(
+        &self,
+        key: PyHashKey,
+        read_existing: impl FnOnce(&TupleDigestEntry) -> Option<T>,
+        convert_existing: impl FnOnce(TupleId) -> T,
+        compute: impl FnOnce() -> (T, TupleDigestEntry),
+    ) -> (TupleId, T) {
+        if let Some(id) = self.tuple_ids.borrow().get(&key).copied() {
+            let hit = read_existing(&self.tuple_digests.borrow()[id.index()]);
+            return (id, hit.unwrap_or_else(|| convert_existing(id)));
+        }
+        let (value, entry) = compute();
+        let mut digests = self.tuple_digests.borrow_mut();
+        let id = TupleId::new(digests.len());
+        digests.push(entry);
+        self.tuple_ids.borrow_mut().insert(key, id);
+        (id, value)
+    }
+
     /// Interns a hashable tuple's Python equality identity and returns its
     /// id together with its [`ItemKey`] digest, computing it on a first sighting.
     pub(crate) fn tuple_digest(
@@ -443,29 +447,28 @@ impl<'r> IgnoreOrderMemo<'r> {
         key: PyHashKey,
         compute: impl FnOnce() -> ItemKey,
     ) -> (TupleId, ItemKey) {
-        let existing = self.tuple_ids.borrow().get(&key).copied();
-        if let Some(id) = existing {
-            let cached_key = self.tuple_digests.borrow()[id.index()].key.clone();
-            if let Some(item_key) = cached_key {
-                return (id, item_key);
-            }
-            let key_id = self.tuple_digests.borrow()[id.index()]
-                .id
-                .expect("every tuple_digests entry has either key or id");
-            let item_key = self.materialize_tuple_item_key(key_id);
-            self.tuple_digests.borrow_mut()[id.index()].key = Some(item_key.clone());
-            return (id, item_key);
-        }
-
-        let computed = compute();
-        let mut digests = self.tuple_digests.borrow_mut();
-        let id = TupleId::new(digests.len());
-        digests.push(TupleDigestEntry {
-            key: Some(computed.clone()),
-            id: None,
-        });
-        self.tuple_ids.borrow_mut().insert(key, id);
-        (id, computed)
+        self.get_or_insert_tuple(
+            key,
+            |entry| entry.key.clone(),
+            |id| {
+                let key_id = self.tuple_digests.borrow()[id.index()]
+                    .id
+                    .expect("every tuple_digests entry has either key or id");
+                let item_key = self.materialize_tuple_item_key(key_id);
+                self.tuple_digests.borrow_mut()[id.index()].key = Some(item_key.clone());
+                item_key
+            },
+            || {
+                let computed = compute();
+                (
+                    computed.clone(),
+                    TupleDigestEntry {
+                        key: Some(computed),
+                        id: None,
+                    },
+                )
+            },
+        )
     }
 
     /// [`Self::tuple_digest`] for the hash-consed `ignore_order` path, returning
@@ -475,30 +478,29 @@ impl<'r> IgnoreOrderMemo<'r> {
         key: PyHashKey,
         compute: impl FnOnce() -> ItemKeyId,
     ) -> (TupleId, ItemKeyId) {
-        let existing = self.tuple_ids.borrow().get(&key).copied();
-        if let Some(id) = existing {
-            let cached_id = self.tuple_digests.borrow()[id.index()].id;
-            if let Some(key_id) = cached_id {
-                return (id, key_id);
-            }
-            let item_key = self.tuple_digests.borrow()[id.index()]
-                .key
-                .clone()
-                .expect("every tuple_digests entry has either key or id");
-            let key_id = self.intern_tuple_item_key(&item_key);
-            self.tuple_digests.borrow_mut()[id.index()].id = Some(key_id);
-            return (id, key_id);
-        }
-
-        let computed = compute();
-        let mut digests = self.tuple_digests.borrow_mut();
-        let id = TupleId::new(digests.len());
-        digests.push(TupleDigestEntry {
-            key: None,
-            id: Some(computed),
-        });
-        self.tuple_ids.borrow_mut().insert(key, id);
-        (id, computed)
+        self.get_or_insert_tuple(
+            key,
+            |entry| entry.id,
+            |id| {
+                let item_key = self.tuple_digests.borrow()[id.index()]
+                    .key
+                    .clone()
+                    .expect("every tuple_digests entry has either key or id");
+                let key_id = self.intern_tuple_item_key(&item_key);
+                self.tuple_digests.borrow_mut()[id.index()].id = Some(key_id);
+                key_id
+            },
+            || {
+                let computed = compute();
+                (
+                    computed,
+                    TupleDigestEntry {
+                        key: None,
+                        id: Some(computed),
+                    },
+                )
+            },
+        )
     }
 
     /// Interns one set-member content identity to its [`RepId`]: the id

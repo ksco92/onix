@@ -62,34 +62,16 @@ pub(crate) fn compute_pairs(
         let (_, added_value) = t2.get(added_key);
         for (removed_idx, &removed_key) in hashes_removed.iter().enumerate() {
             let (old_idx, removed_value) = t1.get(removed_key);
-            // Only container pairs are memoized; the key is content only.
-            let cache_key = match (removed_dist[removed_idx], added_dist[added_idx]) {
-                (Some(removed_id), Some(added_id)) => Some((removed_id, added_id)),
-                _ => None,
-            };
-            let distance = if let Some(cached) = cache_key.and_then(|key| memo.get(&key)) {
-                cached.distance
-            } else {
-                let (computed, diff_length) = rough_distance(
-                    removed_value,
-                    added_value,
-                    CUTOFF_DISTANCE_FOR_PAIRS,
-                    depth,
-                    opts,
-                    memo,
-                )
-                .map_err(|error| error.under(&[PathSegment::Index(old_idx)]))?;
-                if let (Some(key), Some(diff_length)) = (cache_key, diff_length) {
-                    memo.put(
-                        key,
-                        CachedDistance {
-                            distance: computed,
-                            diff_length,
-                        },
-                    );
-                }
-                computed
-            };
+            let cache_key = removed_dist[removed_idx].zip(added_dist[added_idx]);
+            let distance = pair_distance(
+                removed_value,
+                added_value,
+                cache_key,
+                old_idx,
+                depth,
+                opts,
+                memo,
+            )?;
             if distance >= CUTOFF_DISTANCE_FOR_PAIRS {
                 continue;
             }
@@ -111,6 +93,39 @@ pub(crate) fn compute_pairs(
         &mut most_in_common_pairs,
         &mut distances_to_from_hashes,
     ))
+}
+
+fn pair_distance(
+    removed_value: &crate::value::Value,
+    added_value: &crate::value::Value,
+    cache_key: Option<(DistId, DistId)>,
+    old_idx: usize,
+    depth: usize,
+    opts: &DiffOptions,
+    memo: &IgnoreOrderMemo,
+) -> Result<f64, Box<Error>> {
+    if let Some(cached) = cache_key.and_then(|key| memo.get(&key)) {
+        return Ok(cached.distance);
+    }
+    let (computed, diff_length) = rough_distance(
+        removed_value,
+        added_value,
+        CUTOFF_DISTANCE_FOR_PAIRS,
+        depth,
+        opts,
+        memo,
+    )
+    .map_err(|error| error.under(&[PathSegment::Index(old_idx)]))?;
+    if let (Some(key), Some(diff_length)) = (cache_key, diff_length) {
+        memo.put(
+            key,
+            CachedDistance {
+                distance: computed,
+                diff_length,
+            },
+        );
+    }
+    Ok(computed)
 }
 
 /// Drains `distances_to_from_hashes` ascending and each candidate bucket LIFO

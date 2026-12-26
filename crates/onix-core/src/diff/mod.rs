@@ -21,8 +21,8 @@ pub use options::{
 
 pub(crate) use array::array_diff;
 pub(crate) use dispatch::{
-    check_map_depth, check_traversal_depth, check_value_depth, deeper_than, diff_at, scoped,
-    values_equal,
+    check_map_depth, check_traversal_depth, check_value_depth, deeper_than, diff_at,
+    max_depth_error, scoped, values_equal,
 };
 pub(crate) use object::object_diff;
 #[cfg(test)]

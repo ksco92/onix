@@ -144,7 +144,7 @@ pub(crate) fn numeric_distance(n1: f64, n2: f64, cutoff: f64) -> f64 {
 /// `DeepHash`'s structural node count: `1` per scalar, `1` plus the children for a container, and
 /// one more per dict key. Reuses `memo`'s pinned-node cache on containers.
 ///
-/// Recurses natively; callers first run [`crate::diff::check_value_depth`]
+/// Recurses natively; callers first run `check_value_depth_cached`
 /// (`docs/design/ignore-order.md`'s "Depth safety").
 pub(crate) fn rough_length(value: &Value, memo: &IgnoreOrderMemo) -> usize {
     match value {

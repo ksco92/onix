@@ -24,7 +24,7 @@ use super::memo::CachedItemKey;
 /// A hash-consed structural identity for one side of a candidate pair in the
 /// distance memo (`Value`'s `PartialEq`, not [`ItemKey`], which ignores the
 /// order and repetition the distance reads; issue #31).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DistId(usize);
 
 impl DistId {
@@ -420,7 +420,7 @@ fn build_dist_object_node(
                 kind: map.kind(),
                 identity: Arc::clone(identity),
                 lengths: map.lengths(),
-                class_attributes: map.class_attributes().to_vec().into_boxed_slice(),
+                class_attributes: Box::from(map.class_attributes()),
                 instance: map.instance(),
             })
         })
@@ -679,19 +679,7 @@ pub(crate) fn set_member_digest(root: &Value, memo: &IgnoreOrderMemo) -> RepId {
 
     while let Some(value) = stack.pop() {
         order.push(value);
-        match value {
-            Value::Array(items) | Value::Tuple(items) => stack.extend(items.iter()),
-            Value::Set(items) | Value::FrozenSet(items) => stack.extend(items.iter()),
-            Value::Object(map) => stack.extend(map.values()),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::Str(_)
-            | Value::DateTime(_)
-            | Value::Date(_)
-            | Value::Time(_)
-            | Value::TimeDelta(_) => {}
-        }
+        stack.extend(value.children());
     }
 
     // Each entry: the node's content id and its Python-equality part (`None` when unhashable,
