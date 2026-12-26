@@ -3,7 +3,7 @@
 //! parse/diff timing line) to the caller-supplied `stdout`/`stderr`.
 
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onix_core::{DiffOptions, Value};
 
@@ -17,19 +17,19 @@ pub(crate) const EXIT_IO_OR_PARSE_ERROR: u8 = 2;
 /// Exit code for [`onix_core::Error::MaxDepthExceeded`].
 pub(crate) const EXIT_MAX_DEPTH_EXCEEDED: u8 = 3;
 
-/// Reads `path` and parses it as JSON, returning both the raw text (kept for
-/// `--timing`'s re-parse) and the parsed value, or a human-readable error
-/// message on either failure.
-pub(crate) fn read_json_file(path: &str) -> Result<(String, Value), String> {
+/// Reads and parses `path` as JSON, dropping the raw text before returning the
+/// parsed value and its parse duration.
+pub(crate) fn read_json_file(path: &str) -> Result<(Value, Duration), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let parse_start = Instant::now();
     let value =
         serde_json::from_str(&text).map_err(|e| format!("failed to parse {path} as JSON: {e}"))?;
-    Ok((text, value))
+    Ok((value, parse_start.elapsed()))
 }
 
 /// Wraps [`read_json_file`] for [`run`]'s two call sites: on failure, writes
 /// the error to `stderr` and returns [`EXIT_IO_OR_PARSE_ERROR`] as an `Err`.
-fn read_or_bail(path: &str, stderr: &mut dyn Write) -> Result<(String, Value), u8> {
+fn read_or_bail(path: &str, stderr: &mut dyn Write) -> Result<(Value, Duration), u8> {
     read_json_file(path).map_err(|message| {
         let _ = writeln!(stderr, "error: {message}");
         EXIT_IO_OR_PARSE_ERROR
@@ -70,11 +70,11 @@ pub(crate) fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
         }
     };
 
-    let (a_text, a_value) = match read_or_bail(&parsed.a_path, stderr) {
+    let (a_value, a_parse) = match read_or_bail(&parsed.a_path, stderr) {
         Ok(read) => read,
         Err(code) => return code,
     };
-    let (b_text, b_value) = match read_or_bail(&parsed.b_path, stderr) {
+    let (b_value, b_parse) = match read_or_bail(&parsed.b_path, stderr) {
         Ok(read) => read,
         Err(code) => return code,
     };
@@ -90,11 +90,7 @@ pub(crate) fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
     let diff_ns = diff_start.elapsed().as_nanos();
 
     if parsed.timing {
-        let parse_start = Instant::now();
-        let _: Result<Value, _> = serde_json::from_str(&a_text);
-        let _: Result<Value, _> = serde_json::from_str(&b_text);
-        let parse_ns = parse_start.elapsed().as_nanos();
-
+        let parse_ns = a_parse.saturating_add(b_parse).as_nanos();
         let timing = serde_json::json!({"parse_ns": parse_ns, "diff_ns": diff_ns});
         let _ = writeln!(stderr, "{timing}");
     }
