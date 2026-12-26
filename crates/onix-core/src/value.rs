@@ -346,6 +346,12 @@ impl<T> Typed<T> {
         self.class_name.as_deref()
     }
 
+    /// A cloned handle to the subclass name, or `None` for the exact base type.
+    #[must_use]
+    pub(crate) fn class_name_arc(&self) -> Option<Arc<str>> {
+        self.class_name.clone()
+    }
+
     /// Unwraps, discarding the class name.
     pub(crate) fn into_inner(self) -> T {
         self.inner
@@ -948,6 +954,12 @@ impl SetItems {
     pub fn type_name(&self) -> Option<&str> {
         self.type_name.as_deref()
     }
+
+    /// A cloned handle to the subclass name, or `None` for the exact base type.
+    #[must_use]
+    pub(crate) fn type_name_arc(&self) -> Option<Arc<str>> {
+        self.type_name.clone()
+    }
 }
 
 impl std::ops::Deref for SetItems {
@@ -1152,7 +1164,7 @@ impl Key {
 /// What an [`Object`]'s entries represent. A `dict` entry renders as a subscript
 /// (`root['key']`), a custom object's attribute as a dotted access (`root.attr`), and the two
 /// never hash-match or pair under `ignore_order`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     /// A Python `dict` (or a `dict` subclass), rendered with subscript paths.
     Dict,
@@ -1211,7 +1223,7 @@ struct ObjectClass {
 }
 
 /// The lengths `ignore_order`'s distance reads off a custom object beyond its attributes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectLengths {
     /// `len(obj.__dict__)`, `0` without one: `_get_item_length` of the object.
     pub dict_len: usize,
@@ -1336,6 +1348,20 @@ impl Object {
     #[must_use]
     pub fn type_name(&self) -> Option<&str> {
         self.class.as_ref().map(|class| class.name.as_ref())
+    }
+
+    /// The class or token identity, or `None` for a plain `dict`.
+    #[must_use]
+    pub(crate) fn class_identity(&self) -> Option<&Arc<str>> {
+        self.class.as_ref().map(|class| &class.identity)
+    }
+
+    /// Sorted names of entries read from the class, empty for a plain `dict`.
+    #[must_use]
+    pub(crate) fn class_attributes(&self) -> &[Arc<str>] {
+        self.class
+            .as_ref()
+            .map_or(&[], |class| &class.class_attributes)
     }
 
     /// Whether `self` and `other` are the same Python class: equal class identity and kind

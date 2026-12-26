@@ -16,12 +16,18 @@ pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxH
 /// `FxHash` uses a fixed, public seed ([`FX_SEED`]) and an invertible step: a crafted
 /// collision degrades an `FxHash` map or set from `O(1)` to `O(n)` per operation, pushing
 /// [`HashedList::build`](super::hash::HashedList::build) from `O(n)` to `O(n²)` on an
-/// all-colliding list, on top of the module's `O(N²)` pairing.
-/// [`HashedList`](super::hash::HashedList), `AddedCandidates`, the pairing/`used` sets and
-/// its result maps (`most_in_common_pairs`, `pairs`), `consumed_removed`, and the distance
-/// memo are `FxHash`-keyed and reached only under `ignore_order=true`: an accepted,
-/// documented `DoS` trade-off — `SipHash` there slows the pairing hot path. No default-path
-/// table is `FxHash`-keyed:
+/// all-colliding list, on top of the module's `O(N²)` pairing. Every `FxHash` table in this
+/// module is reached only under `ignore_order=true` — an accepted, documented `DoS` trade-off,
+/// as `SipHash` there slows the pairing hot path:
+///
+/// - [`IgnoreOrderMemo`](super::memo::IgnoreOrderMemo): `cache` (distance memo),
+///   `item_key_intern` (hash-consed equivalence keys), `dist_intern` (hash-consed structural
+///   distance keys), and `node_cache` (scoped per-diff pinned-node side cache).
+/// - [`HashedList`](super::hash::HashedList): `info` (per-list distinct-item table).
+/// - `pairing`: `AddedCandidates::buckets`, `most_in_common_pairs`, `used`, and `pairs`.
+/// - `mod`: `consumed_removed` and `unpaired_added_indices`.
+///
+/// No default-path (`ignore_order=false`) table is `FxHash`-keyed:
 /// [`IgnoreOrderMemo`](super::memo::IgnoreOrderMemo)'s `tuple_ids`, which set comparison
 /// reaches through `set_member_digest` -> `tuple_keyed` -> `tuple_digest` for a tuple dict
 /// key inside a set member, is a `BTreeMap` (below), and
@@ -30,13 +36,14 @@ pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxH
 /// merge, with no table. Bound untrusted input against the module's `O(N²)` pairing
 /// regardless of hasher.
 ///
-/// Every `FxHash`-keyed type carrying a float ([`ItemKey`](super::hash::ItemKey),
-/// [`ScalarKey`](crate::lcs::ScalarKey), and the distance memo's
-/// [`DistKey`](super::hash::DistKey) via `number_key`) mixes its bits first
-/// ([`mix_float_bits`](crate::lcs::mix_float_bits)), so integral and half-integer floats —
-/// whose raw bit patterns share many trailing zeros — do not collide by accident. Every `NaN`
-/// additionally folds onto one fixed key, matching `DeepHash`'s `str()`-based digest: this
-/// changes which values these tables treat as the same item, not their per-lookup cost.
+/// Every `FxHash`-keyed type carrying a float ([`ScalarItemKey`](super::hash::ScalarItemKey),
+/// [`ScalarKey`](crate::lcs::ScalarKey), and [`DistNode`](super::hash::DistNode)) or a
+/// pointer address (`NodePtr`) mixes its bits first
+/// ([`mix_float_bits`](crate::lcs::mix_float_bits)), so aligned pointers and integral or
+/// half-integer floats — whose raw bit patterns share trailing zeros — do not collide by
+/// accident. Every `NaN` in `ScalarItemKey` additionally folds onto one fixed key, matching
+/// `DeepHash`'s `str()`-based digest: this changes which values these tables treat as the
+/// same item, not their per-lookup cost.
 ///
 /// `node_table`, `member_content` and `tuple_ids` in `IgnoreOrderMemo` are `BTreeMap`s instead,
 /// since they are keyed by attacker-controlled member content and reached on the default path
@@ -44,13 +51,15 @@ pub(crate) type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<FxH
 /// walks the whole probed key — `member_content`'s `MemberContent::UnhashableDict` key is
 /// itself keyed by each dict key's own `ItemKey` tree, not a flat string.
 ///
-/// An integer beyond `i128` (`ItemKey::BigInt`) hashes and compares by its magnitude digits,
-/// `O(digits)` not `O(1)` per lookup — inside a hashable tuple it reaches the same cost via
-/// `ScalarKey::Big` and `tuple_ids`, through `PyHashPart::Scalar` — a cost the `ignore_order`
-/// element-count cap does not bound: one huge integer costs its own digit length regardless
-/// of element count. A custom object's `ItemKey::Object` costs `ItemKey::Dict`'s full walk
-/// plus one class-name comparison, and two distinct classes sharing a `__name__` share its
-/// bucket; `ItemKey::Opaque` costs one identity string comparison.
+/// `ItemKeyNode` and `DistNode` intern one container level at a time (`O(arity)` per miss,
+/// `O(1)` per subsequent lookup through `ItemKeyId`/`DistId` and `node_cache`). An integer
+/// beyond `i128` (`ScalarItemKey::BigInt` / `DistNode::BigInt`) hashes and compares by its
+/// magnitude digits, `O(digits)` not `O(1)` per lookup — inside a hashable tuple it reaches
+/// the same cost via `ScalarKey::Big` and `tuple_ids`, through `PyHashPart::Scalar` — a cost
+/// the `ignore_order` element-count cap does not bound: one huge integer costs its own digit
+/// length regardless of element count. A custom object's `ItemKeyNode::Object` hashes one
+/// class-name string plus its interned attribute pairs, and two distinct classes sharing a
+/// `__name__` share its bucket; `ItemKeyNode::Opaque` costs one identity string comparison.
 #[derive(Default)]
 pub(crate) struct FxHasher {
     pub(crate) hash: u64,

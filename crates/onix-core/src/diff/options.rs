@@ -147,9 +147,11 @@ pub(crate) fn diff_with_options_memo(
     if values_equal(a, b) {
         return Ok(Report::new());
     }
-    let mut path = Vec::new();
-    diff_at(&mut path, a, b, 0, opts, memo).map(|mut report| {
-        report.merge_mutual_add_removes();
-        report
+    memo.with_pinned_nodes(opts.ignore_order, || {
+        let mut path = Vec::new();
+        diff_at(&mut path, a, b, 0, opts, memo).map(|mut report| {
+            report.merge_mutual_add_removes();
+            report
+        })
     })
 }
