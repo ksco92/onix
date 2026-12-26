@@ -460,7 +460,6 @@ mod tests {
 
     #[test]
     fn scatter_cells_orders_by_key_group_and_breaks_ties_by_crank_then_gidx() {
-        // Without ties: each row maps to its own group and preserves chunk emission order.
         let unique = RowRanks {
             groups: vec![2, 0, 1],
             num_groups: 3,
@@ -471,8 +470,6 @@ mod tests {
         assert_eq!(sources, [(1, 0), (1, 1), (0, 0), (0, 1)]);
         assert_eq!(key_take, UInt32Array::from(vec![2u32, 2, 0, 0]));
 
-        // With ties: gidx 0 and gidx 2 share rendered key "1970-01-01" (group 0),
-        // gidx 1 has "1970-01-02" (group 1). Output orders by (group, crank, gidx).
         let renders: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec![
             "1970-01-01",
             "1970-01-02",
