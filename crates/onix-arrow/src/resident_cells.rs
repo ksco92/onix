@@ -264,7 +264,10 @@ impl<'a> LazyRenderers<'a> {
         side: Side,
         cell: Option<(u32, usize)>,
         buf: &'b mut String,
-    ) -> Result<Option<&'b str>, TableDiffError> {
+    ) -> Result<Option<&'b str>, TableDiffError>
+    where
+        'a: 'b,
+    {
         let Some((batch, row)) = cell else {
             return Ok(None);
         };
@@ -276,7 +279,10 @@ impl<'a> LazyRenderers<'a> {
             let single = arrays[batch as usize].slice(row, 1);
             let cast = arrow_cast::cast(&single, target).map_err(|e| read_error(&e))?;
             let renderer = SideRenderer::new(&cast, self.opts)?;
-            return render_side(false, &renderer, 0, &self.plan.name, suffix, buf);
+            buf.clear();
+            renderer.render_into(0, &self.plan.name, buf)?;
+            buf.push_str(suffix);
+            return Ok(Some(buf.as_str()));
         }
         let slot = match side {
             Side::Left => &mut self.left,
