@@ -1,5 +1,6 @@
 //! Columnar cell-pass builders and parallel sort/scatter/interleave output
-//! assembly for the partitioned row diff (`row_diff::diff_cells_streaming`).
+//! assembly shared by both parallel row-diff paths (`row_diff::diff_cells_streaming`
+//! and `resident_cells::diff_cells_resident`).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -142,7 +143,7 @@ struct MergePair<'a, T> {
     out: &'a mut [T],
 }
 
-fn parallel_sort_by<T: Send + Sync + Copy>(
+pub(crate) fn parallel_sort_by<T: Send + Sync + Copy>(
     slice: &mut [T],
     threads: usize,
     cmp: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync),
@@ -208,7 +209,7 @@ struct RowRanks {
     has_ties: bool,
 }
 
-// `num_rows` fits `u32`, checked in `diff_members_parallel`.
+// `num_rows` fits `u32`, checked in `diff_members_parallel` and `diff_cells_resident`.
 #[allow(clippy::cast_possible_truncation)]
 fn compute_row_ranks(key_renders: &[ArrayRef], num_rows: usize, threads: usize) -> RowRanks {
     let mut row_order: Vec<u32> = (0..num_rows as u32).collect();

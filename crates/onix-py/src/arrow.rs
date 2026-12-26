@@ -87,6 +87,13 @@ impl TableInput for DiffInput {
             Self::Spooled(input) => input.open(),
         }
     }
+
+    fn resident_batches(&self) -> Option<&[RecordBatch]> {
+        match self {
+            Self::Memory(input) => input.resident_batches(),
+            Self::Spooled(_) => None,
+        }
+    }
 }
 
 /// Returns `true` only for known already-resident table or batch containers;

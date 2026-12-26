@@ -58,12 +58,36 @@
 //! assert_eq!(diff.rows_added().num_rows(), 1);
 //! ```
 
+/// Runs `$body` as a profiled pass named `$label` under the `profile` feature,
+/// where the pass boundary is where the profiler reads wall time and peak RSS;
+/// expands to `$body` unchanged otherwise.
+#[cfg(feature = "profile")]
+macro_rules! pass {
+    ($label:expr, $body:expr) => {{
+        let __guard = $crate::profile::enter($label);
+        let __result = $body;
+        drop(__guard);
+        __result
+    }};
+}
+
+#[cfg(not(feature = "profile"))]
+macro_rules! pass {
+    ($label:expr, $body:expr) => {
+        $body
+    };
+}
+
+pub(crate) use pass;
+
 mod cell_reorder;
 mod error;
 mod json_rows;
 mod options;
 #[cfg(feature = "profile")]
 pub mod profile;
+mod resident;
+mod resident_cells;
 mod row_diff;
 mod schema;
 pub mod spool;

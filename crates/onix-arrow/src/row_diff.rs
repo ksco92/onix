@@ -36,27 +36,6 @@ use crate::cell_reorder::{
     CellColumnBuilders, CellColumns, Reorder, WorkerCells, reorder_output, worker_count,
 };
 
-/// Runs `$body` as a profiled pass named `$label` under the `profile` feature,
-/// where the pass boundary is where the profiler reads wall time and peak RSS;
-/// expands to `$body` unchanged otherwise, so the un-instrumented build adds no
-/// lines.
-#[cfg(feature = "profile")]
-macro_rules! pass {
-    ($label:expr, $body:expr) => {{
-        let __guard = $crate::profile::enter($label);
-        let __result = $body;
-        drop(__guard);
-        __result
-    }};
-}
-
-#[cfg(not(feature = "profile"))]
-macro_rules! pass {
-    ($label:expr, $body:expr) => {
-        $body
-    };
-}
-
 /// Adds `$body`'s wall time to the additive profile sub-cost named `$label`
 /// under the `profile` feature (for a cost that interleaves with others inside
 /// one pass, so it cannot be its own [`pass!`]); expands to `$body` otherwise.
@@ -90,6 +69,12 @@ pub trait TableInput {
     ///
     /// [`TableDiffError::Read`] if a reader cannot be opened.
     fn open(&self) -> Result<Box<dyn RecordBatchReader + Send>, TableDiffError>;
+
+    /// The underlying in-memory batches when already resident; streaming or
+    /// spooled inputs return `None` to stay on the bounded-memory spill path.
+    fn resident_batches(&self) -> Option<&[RecordBatch]> {
+        None
+    }
 }
 
 /// A [`TableInput`] backed by record batches already in memory, re-openable by
@@ -121,6 +106,10 @@ impl TableInput for MemoryInput {
             self.schema.clone(),
         )))
     }
+
+    fn resident_batches(&self) -> Option<&[RecordBatch]> {
+        Some(&self.batches)
+    }
 }
 
 use crate::error::TableDiffError;
@@ -138,14 +127,14 @@ const DOMAIN_ROW: u8 = 2;
 const DOMAIN_CELL: u8 = 3;
 
 /// The `change` label for a cell whose value differs.
-const CHANGE_VALUE: &str = "value_changed";
+pub(crate) const CHANGE_VALUE: &str = "value_changed";
 /// The `change` label for a cell non-null on the left and null on the right.
-const CHANGE_BECAME_NULL: &str = "became_null";
+pub(crate) const CHANGE_BECAME_NULL: &str = "became_null";
 /// The `change` label for a cell null on the left and non-null on the right.
-const CHANGE_BECAME_NON_NULL: &str = "became_non_null";
+pub(crate) const CHANGE_BECAME_NON_NULL: &str = "became_non_null";
 /// The `change` label for a cell whose value domain differs between the sides.
 /// See [`value_domain`].
-const CHANGE_TYPE: &str = "type_changed";
+pub(crate) const CHANGE_TYPE: &str = "type_changed";
 
 // Per-cell type tags, written before the value so two values of different kinds
 // (a string `"1"` and an integer `1`) never hash equal.
@@ -164,7 +153,7 @@ const TAG_INTERVAL: u8 = 10;
 /// The per-diff SipHash-1-3 key (`k0`, `k1`), 16 bytes of OS randomness. Both
 /// sides of one diff share it so their hashes are comparable; a different diff
 /// draws a fresh key, so a chosen input cannot precompute collisions.
-struct RowHasher {
+pub(crate) struct RowHasher {
     k0: u64,
     k1: u64,
 }
@@ -277,9 +266,9 @@ fn random_key_error(error: getrandom::Error) -> TableDiffError {
 
 /// The column indices, on one side, of the key columns (in the caller's key
 /// order) and the common non-key columns (sorted by name so both sides agree).
-struct SideColumns {
-    key: Vec<usize>,
-    value: Vec<usize>,
+pub(crate) struct SideColumns {
+    pub(crate) key: Vec<usize>,
+    pub(crate) value: Vec<usize>,
 }
 
 /// Resolves, for one schema, the key columns in the caller's order and the
@@ -418,7 +407,7 @@ pub(super) fn decoded(column: &ArrayRef) -> Result<ArrayRef, TableDiffError> {
 /// The integer value of a boolean or any-width integer cell, folded to `i128`;
 /// `None` for any other type. Booleans map to `0`/`1`, so `true` hashes like the
 /// integer `1`.
-fn integer_value(array: &ArrayRef, row: usize) -> Option<i128> {
+pub(crate) fn integer_value(array: &dyn Array, row: usize) -> Option<i128> {
     Some(match array.data_type() {
         DataType::Boolean => i128::from(array.as_boolean().value(row)),
         DataType::Int8 => i128::from(array.as_primitive::<Int8Type>().value(row)),
@@ -477,7 +466,7 @@ fn hash_cell(
     // Bool and every integer width fold to one integer form (`1`, `1.0`, `true`
     // all hash equal); decimals fold to a common exact value; both handled first
     // so the match below stays short.
-    if let Some(value) = integer_value(array, row) {
+    if let Some(value) = integer_value(array.as_ref(), row) {
         hash_int(hasher, value);
         return Ok(());
     }
@@ -766,7 +755,7 @@ struct SidePass {
 /// inner step of the sequential and parallel hash passes (as [`hash_batch_keys`]
 /// is for the key-only materialize/cell scans). `key_is_null` is true when any
 /// key column is null in that row.
-fn hash_batch_row_pairs(
+pub(crate) fn hash_batch_row_pairs(
     batch: &RecordBatch,
     columns: &SideColumns,
     key_names: &[&str],
@@ -861,22 +850,22 @@ const MAX_PARTITIONS: usize = 64;
 
 /// The partition count for a given worker count: the workers, capped so the
 /// per-partition buffers do not grow with the thread count.
-fn partition_count(threads: usize) -> usize {
+pub(crate) fn partition_count(threads: usize) -> usize {
     threads.clamp(1, MAX_PARTITIONS)
 }
 
 /// The column names, hasher, and worker count the hash pass needs.
-struct HashConfig<'a> {
-    key_names: &'a [&'a str],
-    value_names: &'a [&'a str],
-    hasher: &'a RowHasher,
-    threads: usize,
+pub(crate) struct HashConfig<'a> {
+    pub(crate) key_names: &'a [&'a str],
+    pub(crate) value_names: &'a [&'a str],
+    pub(crate) hasher: &'a RowHasher,
+    pub(crate) threads: usize,
 }
 
 /// The partition a key hash belongs to. The hash is a keyed `SipHash` output,
 /// so its low bits are uniform and the modulo balances partitions across
 /// workers.
-fn partition_of(key_hash: u128, partitions: usize) -> usize {
+pub(crate) fn partition_of(key_hash: u128, partitions: usize) -> usize {
     (key_hash % partitions as u128) as usize
 }
 
@@ -936,9 +925,19 @@ fn cell_streaming_passes() -> usize {
     CELL_STREAMING_PASSES.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+pub(crate) fn record_parallel_hash_pass() {
+    PARALLEL_HASH_PASSES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn set_min_parallel_rows_override(value: Option<usize>) {
+    MIN_PARALLEL_ROWS_OVERRIDE.with(|cell| cell.set(value));
+}
+
 /// The row threshold below which the diff stays single-threaded. A test can
 /// override it per-thread; production always uses [`MIN_PARALLEL_ROWS`].
-fn min_parallel_rows() -> usize {
+pub(crate) fn min_parallel_rows() -> usize {
     #[cfg(test)]
     if let Some(value) = MIN_PARALLEL_ROWS_OVERRIDE.with(std::cell::Cell::get) {
         return value;
@@ -1083,7 +1082,7 @@ fn hash_parallel(
 type PeekedSide = (Vec<RecordBatch>, Box<dyn RecordBatchReader + Send>, bool);
 
 /// The decoded-byte bound on a side's peek; reaching it marks the side large.
-const MAX_PEEK_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PEEK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Reads from `reader` into a buffer until it reaches [`MIN_PARALLEL_ROWS`] rows
 /// or [`MAX_PEEK_BYTES`] of decoded data (marking the side large), or the reader
@@ -1162,7 +1161,7 @@ struct SharedSink {
 /// Maximum rows per batch sent to parallel workers; larger batches split via zero-copy slicing.
 const PARALLEL_CHUNK_ROWS: usize = 32_768;
 
-fn for_each_chunk<E>(
+pub(crate) fn for_each_chunk<E>(
     batch: RecordBatch,
     mut emit: impl FnMut(RecordBatch) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -1630,7 +1629,10 @@ fn push_filtered(
 /// through [`unshared`] when it keeps at most half the source's rows, so a small
 /// selection held past its scan does not keep its input batch alive; a larger
 /// one is kept as is, since the copy would cost more than it frees.
-fn owned_batch(batch: RecordBatch, source_rows: usize) -> Result<RecordBatch, TableDiffError> {
+pub(crate) fn owned_batch(
+    batch: RecordBatch,
+    source_rows: usize,
+) -> Result<RecordBatch, TableDiffError> {
     if batch.num_rows() * 2 > source_rows {
         return Ok(batch);
     }
@@ -1661,7 +1663,7 @@ fn map_batch_columns(
     RecordBatch::try_new_with_options(batch.schema(), columns, &options).map_err(|e| read_error(&e))
 }
 
-fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
+pub(crate) fn unshared_batch(batch: RecordBatch) -> Result<RecordBatch, TableDiffError> {
     map_batch_columns(batch, unshared)
 }
 
@@ -1745,13 +1747,13 @@ struct Materialize<'a> {
 }
 
 /// The borrowed inputs the materialize pass shares across both sides.
-struct MemberPass<'a> {
-    left_columns: &'a SideColumns,
-    right_columns: &'a SideColumns,
+pub(crate) struct MemberPass<'a> {
+    pub(crate) left_columns: &'a SideColumns,
+    pub(crate) right_columns: &'a SideColumns,
     key_names: &'a [&'a str],
     hasher: &'a RowHasher,
-    dup_schema: &'a SchemaRef,
-    key_output_types: &'a [DataType],
+    pub(crate) dup_schema: &'a SchemaRef,
+    pub(crate) key_output_types: &'a [DataType],
 }
 
 impl<'a> MemberPass<'a> {
@@ -1773,7 +1775,7 @@ impl<'a> MemberPass<'a> {
 }
 
 /// The duplicate-key report's schema without its two count columns.
-fn key_only_schema(dup_schema: &Schema) -> SchemaRef {
+pub(crate) fn key_only_schema(dup_schema: &Schema) -> SchemaRef {
     let key_field_count = dup_schema.fields().len() - 2;
     SchemaRef::new(Schema::new(dup_schema.fields()[..key_field_count].to_vec()))
 }
@@ -1923,7 +1925,7 @@ fn compact_view_array(array: &ArrayRef) -> Result<Option<ArrayRef>, TableDiffErr
 /// Concatenates batches into one (compacting any `Utf8View`/`BinaryView`
 /// variadic buffers so output IPC bytes are independent of input chunking), or
 /// returns an empty batch of `schema` when there are none.
-fn concat_or_empty(
+pub(crate) fn concat_or_empty(
     schema: &SchemaRef,
     batches: &[RecordBatch],
 ) -> Result<RecordBatch, TableDiffError> {
@@ -2068,7 +2070,11 @@ pub(crate) fn cell_is_null(array: &ArrayRef, row: usize) -> bool {
 
 /// The keyed hash of one non-null cell; a cell changes iff its row-hash
 /// contribution does, because both run [`hash_cell`].
-fn cell_hash(hasher: &RowHasher, array: &ArrayRef, row: usize) -> Result<u128, TableDiffError> {
+pub(crate) fn cell_hash(
+    hasher: &RowHasher,
+    array: &ArrayRef,
+    row: usize,
+) -> Result<u128, TableDiffError> {
     let mut cell = hasher.start(DOMAIN_CELL);
     hash_cell(&mut cell, array, "", row)?;
     Ok(cell.finish())
@@ -2149,7 +2155,7 @@ impl<'a> SideRenderer<'a> {
 /// Returns [`TableDiffError::EqualRenderings`] when a `value_changed` record
 /// carries two equal renderings: a typed error, not a `debug_assert!`, which the
 /// release wheel compiles out.
-fn check_distinct_renderings(
+pub(crate) fn check_distinct_renderings(
     change: &str,
     old: Option<&str>,
     new: Option<&str>,
@@ -2174,7 +2180,7 @@ fn is_float(data_type: &DataType) -> bool {
 /// The common type two cells of differing float width render in (`Float64`), or
 /// `None` to render each side as it is. Rules: `docs/design/row-diff.md`,
 /// "Per-cell changes".
-fn common_render_type(left: &DataType, right: &DataType) -> Option<DataType> {
+pub(crate) fn common_render_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if is_float(left) && is_float(right) && left != right {
         Some(DataType::Float64)
     } else {
@@ -2198,6 +2204,13 @@ fn interval_variant_differs(left: &DataType, right: &DataType) -> bool {
         (left, right),
         (DataType::Interval(l), DataType::Interval(r)) if l != r
     )
+}
+
+/// Whether two decoded column types compare as `type_changed`.
+pub(crate) fn is_type_change(left: &DataType, right: &DataType) -> bool {
+    value_domain(left) != value_domain(right)
+        || timestamp_awareness_differs(left, right)
+        || interval_variant_differs(left, right)
 }
 
 /// The render array and per-cell suffix for one side of a compared column;
@@ -2224,7 +2237,7 @@ fn prepare_render(
 /// The output schema of the per-cell diff: the key columns (decoded, nullable),
 /// then `column`, `old_value`, `new_value`, `change`. Rules:
 /// `docs/design/row-diff.md`, "Per-cell changes".
-fn cells_changed_schema(left: &Schema, key: &[String]) -> SchemaRef {
+pub(crate) fn cells_changed_schema(left: &Schema, key: &[String]) -> SchemaRef {
     let mut fields = Vec::with_capacity(key.len() + 4);
     for name in key {
         let data_type = left
@@ -2300,16 +2313,16 @@ struct CellRecord {
 
 /// The read-only context for the per-cell diff: schemas, key, per-side columns,
 /// common value columns and hasher.
-struct CellDiff<'a> {
-    left_schema: &'a Schema,
+pub(crate) struct CellDiff<'a> {
+    pub(crate) left_schema: &'a Schema,
     right_schema: &'a Schema,
-    key: &'a [String],
-    left_columns: &'a SideColumns,
-    right_columns: &'a SideColumns,
-    common_values: &'a [String],
+    pub(crate) key: &'a [String],
+    pub(crate) left_columns: &'a SideColumns,
+    pub(crate) right_columns: &'a SideColumns,
+    pub(crate) common_values: &'a [String],
     key_names: &'a [&'a str],
-    hasher: &'a RowHasher,
-    key_output_types: &'a [DataType],
+    pub(crate) hasher: &'a RowHasher,
+    pub(crate) key_output_types: &'a [DataType],
     /// Worker threads for the two changed-row scans; `1` is the sequential
     /// path.
     threads: usize,
@@ -2317,7 +2330,7 @@ struct CellDiff<'a> {
 
 /// Returns indices into `common_values` ordered by each column's position in
 /// `left_schema`.
-fn column_rank_order(
+pub(crate) fn column_rank_order(
     left_schema: &Schema,
     common_values: &[String],
 ) -> Result<Vec<usize>, TableDiffError> {
@@ -2432,9 +2445,7 @@ fn emit_column_records(
     let left_dt = left_dec.data_type().clone();
     let right_dt = right_dec.data_type().clone();
 
-    let is_type_change = value_domain(&left_dt) != value_domain(&right_dt)
-        || timestamp_awareness_differs(&left_dt, &right_dt)
-        || interval_variant_differs(&left_dt, &right_dt);
+    let is_type_change = is_type_change(&left_dt, &right_dt);
 
     let common = common_render_type(&left_dt, &right_dt);
     let (left_render, left_suffix) = prepare_render(&left_dec, common.as_ref())?;
@@ -2589,7 +2600,7 @@ fn build_cells_changed(
 /// The schema of a projection of `schema` to `indices` (in that order): the
 /// value-column schema each partition spill file carries, or the key-column
 /// schema of the accumulated `left_keys` batch.
-fn indices_schema(schema: &Schema, indices: &[usize]) -> SchemaRef {
+pub(crate) fn indices_schema(schema: &Schema, indices: &[usize]) -> SchemaRef {
     let fields: Vec<_> = indices
         .iter()
         .map(|&i| schema.fields()[i].clone())
@@ -2878,11 +2889,11 @@ fn concat_decoded_column(
 }
 
 /// Target rows per bucket of a [`KeyIndex`] directory.
-const INDEX_BUCKET_ROWS: usize = 8;
+pub(crate) const INDEX_BUCKET_ROWS: usize = 8;
 
 /// A [`KeyIndex`] count's flag bit: some other-side row of this key had a
 /// different row hash. The low bits count the other side's rows of the key.
-const ROW_DIFFERS: u64 = 1 << 63;
+pub(crate) const ROW_DIFFERS: u64 = 1 << 63;
 
 /// One side's `(key_hash, row_hash)` rows sorted per partition, with a directory
 /// per partition from a hash's top `bits` bits to its bucket's first row, so a
@@ -2984,7 +2995,7 @@ impl KeyIndex {
 /// The directory bucket of `key`: its top `bits` bits (bucket 0 when `bits` is 0).
 // The shifted value has at most `bits` (< 64) significant bits.
 #[allow(clippy::cast_possible_truncation)]
-fn bucket_of(key: u128, bits: u32) -> usize {
+pub(crate) fn bucket_of(key: u128, bits: u32) -> usize {
     key.checked_shr(128 - bits).unwrap_or(0) as usize
 }
 
@@ -3050,9 +3061,9 @@ fn classify_partition(
 
 /// A right key absent from the left: the position of its first row seen so
 /// far, and how many right rows carry it.
-struct FirstRow {
-    at: u64,
-    count: u64,
+pub(crate) struct FirstRow {
+    pub(crate) at: u64,
+    pub(crate) count: u64,
 }
 
 /// Per key-hash partition, every right key absent from the left.
@@ -3459,9 +3470,7 @@ fn plan_columns(
         let right_dec = concat_decoded_column(right_batches, j)?;
         let left_dt = left_dec.data_type().clone();
         let right_dt = right_dec.data_type().clone();
-        let is_type_change = value_domain(&left_dt) != value_domain(&right_dt)
-            || timestamp_awareness_differs(&left_dt, &right_dt)
-            || interval_variant_differs(&left_dt, &right_dt);
+        let is_type_change = is_type_change(&left_dt, &right_dt);
         let compare = if is_type_change {
             CellCompare::TypeChange
         } else if kernel_comparable(&left_dt, &right_dt) {
@@ -3491,7 +3500,7 @@ fn plan_columns(
 /// Whether a column's two decoded types can take [`CellCompare::Kernel`]: one type,
 /// from an explicit list of those whose `distinct` equality (after
 /// [`canonical_floats`] for a float) is [`hash_cell`]'s.
-fn kernel_comparable(left: &DataType, right: &DataType) -> bool {
+pub(crate) fn kernel_comparable(left: &DataType, right: &DataType) -> bool {
     left == right
         && matches!(
             left,
@@ -3529,13 +3538,17 @@ fn kernel_comparable(left: &DataType, right: &DataType) -> bool {
         )
 }
 
+/// Folds every NaN to one canonical NaN and `-0.0` to `0.0` so bitwise
+/// equality matches [`hash_float`].
+pub(crate) fn canonical_f64(v: f64) -> f64 {
+    if v.is_nan() { f64::NAN } else { v + 0.0 }
+}
+
 /// A float column widened to `Float64` with every NaN folded to one NaN and `-0.0`
 /// to `0.0`, so bitwise equality, the kernel's float equality, is [`hash_float`]'s.
 fn canonical_floats(array: &ArrayRef) -> Result<ArrayRef, TableDiffError> {
     let wide = arrow_cast::cast(array, &DataType::Float64).map_err(|e| read_error(&e))?;
-    let folded: Float64Array = wide
-        .as_primitive::<Float64Type>()
-        .unary(|v| if v.is_nan() { f64::NAN } else { v + 0.0 });
+    let folded: Float64Array = wide.as_primitive::<Float64Type>().unary(canonical_f64);
     Ok(Arc::new(folded))
 }
 
@@ -3685,7 +3698,7 @@ fn emit_partition(
         .collect())
 }
 
-fn render_side<'a>(
+pub(crate) fn render_side<'a>(
     is_null: bool,
     renderer: &SideRenderer<'_>,
     row: usize,
@@ -3831,7 +3844,7 @@ fn render_key_column(
 /// key column — the lean form of [`render_key_rows`] used as the output's
 /// primary sort key (timezone stripped, so key types unified across sides need
 /// no aware/naive distinction).
-fn render_key_arrays(
+pub(crate) fn render_key_arrays(
     left_keys: &RecordBatch,
     key_count: usize,
     threads: usize,
@@ -3960,10 +3973,10 @@ fn read_partition_pair(
     })
 }
 
-struct CollectedCells {
-    chunks: Vec<(Vec<u32>, Vec<u32>)>,
-    cell_columns: CellColumns,
-    total_cells: usize,
+pub(crate) struct CollectedCells {
+    pub(crate) chunks: Vec<(Vec<u32>, Vec<u32>)>,
+    pub(crate) cell_columns: CellColumns,
+    pub(crate) total_cells: usize,
 }
 
 fn collect_partition_cells(
@@ -4086,14 +4099,6 @@ pub(crate) fn diff_rows(
         hasher: &hasher,
         threads,
     };
-    #[cfg(feature = "profile")]
-    drop(setup_guard);
-    let (null_keys, mut classified, how) = pass!(
-        "hash and classify",
-        hash_and_classify(left, right, &left_columns, &right_columns, &config)?
-    );
-    let null_key_count = null_keys.len();
-
     let (dup_schema, key_output_types) = dup_key_schema(left_schema, key);
     let member_ctx = MemberPass {
         left_columns: &left_columns,
@@ -4103,9 +4108,6 @@ pub(crate) fn diff_rows(
         dup_schema: &dup_schema,
         key_output_types: &key_output_types,
     };
-    let changed_set: HashSet<u128> = std::mem::take(&mut classified.changed)
-        .into_iter()
-        .collect();
     let mut cell_ctx = CellDiff {
         left_schema,
         right_schema,
@@ -4118,24 +4120,55 @@ pub(crate) fn diff_rows(
         key_output_types: &key_output_types,
         threads: 1,
     };
+    #[cfg(feature = "profile")]
+    drop(setup_guard);
+    if let Some(diff) =
+        crate::resident::try_diff_rows_resident(left, right, &config, &member_ctx, &cell_ctx)?
+    {
+        return Ok(diff);
+    }
+    diff_rows_non_resident(left, right, &config, &member_ctx, &mut cell_ctx)
+}
+
+fn diff_rows_non_resident(
+    left: &impl TableInput,
+    right: &impl TableInput,
+    config: &HashConfig<'_>,
+    member_ctx: &MemberPass<'_>,
+    cell_ctx: &mut CellDiff<'_>,
+) -> Result<RowDiff, TableDiffError> {
+    let (null_keys, mut classified, how) = pass!(
+        "hash and classify",
+        hash_and_classify(
+            left,
+            right,
+            member_ctx.left_columns,
+            member_ctx.right_columns,
+            config
+        )?
+    );
+    let null_key_count = null_keys.len();
+    let changed_set: HashSet<u128> = std::mem::take(&mut classified.changed)
+        .into_iter()
+        .collect();
     let [rows_removed, rows_added, duplicate_keys, cells_changed] = match how {
         Hashed::Sequential => {
             let (rows_removed, rows_added, duplicate_keys) = pass!(
                 "materialize",
-                materialize_row_members(left, right, &member_ctx, &classified)?
+                materialize_row_members(left, right, member_ctx, &classified)?
             );
             let cells_changed = pass!(
                 "cell (sequential)",
-                diff_cells(left, right, &cell_ctx, &changed_set)?
+                diff_cells(left, right, cell_ctx, &changed_set)?
             );
             [rows_removed, rows_added, duplicate_keys, cells_changed]
         }
         Hashed::Parallel(right_capture) => {
-            cell_ctx.threads = threads;
+            cell_ctx.threads = config.threads;
             diff_members_parallel(
                 (left, right),
-                &member_ctx,
-                &cell_ctx,
+                member_ctx,
+                cell_ctx,
                 &classified,
                 &changed_set,
                 right_capture,
@@ -6389,6 +6422,20 @@ mod tests {
 
     // --- Streaming (spilled, partitioned) cell pass -----------------------
 
+    /// Wraps a [`TableInput`] without exposing `resident_batches`, forcing the
+    /// streaming/spilled path even over an in-memory fixture.
+    pub(super) struct StreamingInput<'a, T>(pub(super) &'a T);
+
+    impl<T: TableInput> TableInput for StreamingInput<'_, T> {
+        fn schema(&self) -> SchemaRef {
+            self.0.schema()
+        }
+
+        fn open(&self) -> Result<Box<dyn RecordBatchReader + Send>, TableDiffError> {
+            self.0.open()
+        }
+    }
+
     /// Asserts the streaming cell pass (threads > 1) is byte-identical to the
     /// sequential one over a rich, multi-batch, multi-type input, and that the
     /// parallel diff actually takes the streaming cell path while the
@@ -6402,16 +6449,31 @@ mod tests {
     ) {
         force_parallel_path();
         let before_seq = super::cell_streaming_passes();
+        let before_res = crate::resident_cells::cell_resident_passes();
         let baseline = diff_rows_with(left, right, left_schema, right_schema, key, 1).unwrap();
         assert_eq!(
             super::cell_streaming_passes(),
             before_seq,
             "threads=1 must not take the streaming cell path"
         );
+        assert_eq!(
+            crate::resident_cells::cell_resident_passes(),
+            before_res,
+            "threads=1 must not take the resident cell path"
+        );
+        let stream_left = StreamingInput(left);
+        let stream_right = StreamingInput(right);
         for threads in [2usize, 4, 8] {
             let before = super::cell_streaming_passes();
-            let parallel =
-                diff_rows_with(left, right, left_schema, right_schema, key, threads).unwrap();
+            let parallel = diff_rows_with(
+                &stream_left,
+                &stream_right,
+                left_schema,
+                right_schema,
+                key,
+                threads,
+            )
+            .unwrap();
             assert!(
                 super::cell_streaming_passes() > before,
                 "threads={threads} must take the streaming cell path"
@@ -6420,6 +6482,25 @@ mod tests {
                 parallel, baseline,
                 "threads={threads} streaming cell pass must match the sequential diff"
             );
+            if left.resident_batches().is_some() && right.resident_batches().is_some() {
+                let s_before = super::cell_streaming_passes();
+                let r_before = crate::resident_cells::cell_resident_passes();
+                let resident =
+                    diff_rows_with(left, right, left_schema, right_schema, key, threads).unwrap();
+                assert_eq!(
+                    super::cell_streaming_passes(),
+                    s_before,
+                    "threads={threads} resident input must skip spill streaming"
+                );
+                assert!(
+                    crate::resident_cells::cell_resident_passes() > r_before,
+                    "threads={threads} resident input must take the resident cell path"
+                );
+                assert_eq!(
+                    resident, baseline,
+                    "threads={threads} resident cell pass must match the sequential diff"
+                );
+            }
         }
         use_real_size_gate();
     }
@@ -6651,7 +6732,17 @@ mod tests {
             let v: Int64Array = (0..60_000).map(|i| Some(i + shift)).collect();
             reader(&sch, vec![Arc::new(ids), Arc::new(v)])
         };
-        let error = diff_rows_with(&build(0), &build(1), &sch, &sch, &key(), 4).unwrap_err();
+        let left = build(0);
+        let right = build(1);
+        let error = diff_rows_with(
+            &super::tests::StreamingInput(&left),
+            &super::tests::StreamingInput(&right),
+            &sch,
+            &sch,
+            &key(),
+            4,
+        )
+        .unwrap_err();
         super::FAIL_SPILL_WRITE.with(|c| c.set(false));
         use_real_size_gate();
         assert!(
@@ -8436,6 +8527,34 @@ mod fused_tests {
         assert_eq!(index.bits, vec![0, 6, 6]);
     }
 
+    fn assert_stream_and_resident_match(
+        left: &MemoryInput,
+        right: &MemoryInput,
+        left_schema: &Schema,
+        right_schema: &Schema,
+        keys: &[String],
+        threads: &[usize],
+        seq: &super::RowDiff,
+    ) {
+        let (sl, sr) = (
+            super::tests::StreamingInput(left),
+            super::tests::StreamingInput(right),
+        );
+        let before_stream = super::cell_streaming_passes();
+        let before_res = crate::resident_cells::cell_resident_passes();
+        for &t in threads {
+            let n = NonZeroUsize::new(t).unwrap();
+            let par = super::diff_rows(&sl, &sr, left_schema, right_schema, keys, n).unwrap();
+            let res = super::diff_rows(left, right, left_schema, right_schema, keys, n).unwrap();
+            for actual in [&par, &res] {
+                assert_eq!(actual, seq, "threads={t}");
+                assert_eq!(output_bytes(actual), output_bytes(seq), "threads={t}");
+            }
+        }
+        assert!(super::cell_streaming_passes() >= before_stream + threads.len());
+        assert!(crate::resident_cells::cell_resident_passes() >= before_res + threads.len());
+    }
+
     #[test]
     fn single_large_batch_matches_sequential_across_chunk_boundaries() {
         let chunk = super::PARALLEL_CHUNK_ROWS;
@@ -8503,29 +8622,19 @@ mod fused_tests {
         let left = make_input(left_ids, left_vals);
         let right = make_input(right_ids, right_vals);
 
+        let keys = ["id".to_string()];
         let sequential = super::diff_rows(
             &left,
             &right,
             &schema,
             &schema,
-            &["id".to_string()],
+            &keys,
             NonZeroUsize::new(1).unwrap(),
         )
         .unwrap();
         let hash_before = super::parallel_hash_passes();
-        let cell_before = super::cell_streaming_passes();
-        let parallel = super::diff_rows(
-            &left,
-            &right,
-            &schema,
-            &schema,
-            &["id".to_string()],
-            NonZeroUsize::new(4).unwrap(),
-        )
-        .unwrap();
-
+        assert_stream_and_resident_match(&left, &right, &schema, &schema, &keys, &[4], &sequential);
         assert!(super::parallel_hash_passes() > hash_before);
-        assert!(super::cell_streaming_passes() > cell_before);
         assert_eq!(
             (
                 sequential.counts.rows_removed,
@@ -8535,8 +8644,6 @@ mod fused_tests {
             ),
             (2, 2, 2, 100)
         );
-        assert_eq!(parallel, sequential);
-        assert_eq!(output_bytes(&parallel), output_bytes(&sequential));
     }
 
     fn seen_batches(
@@ -9048,23 +9155,27 @@ mod fused_tests {
         let right = MemoryInput::new(right_schema.clone(), make_batches(true, &right_schema));
         let keys = vec!["k1".to_string(), "k2".to_string()];
 
-        let run = |threads| {
-            let n = NonZeroUsize::new(threads).unwrap();
-            super::diff_rows(&left, &right, &left_schema, &right_schema, &keys, n).unwrap()
-        };
-        let seq = run(1);
-        let before = super::cell_streaming_passes();
-        for threads in [2, 4, 18] {
-            let par = run(threads);
-            assert!(par.counts.rows_changed >= crate::cell_reorder::PARALLEL_SORT_MIN_LEN);
-            assert!(
-                par.cells_changed.num_rows() > crate::cell_reorder::PARALLEL_INTERLEAVE_MIN_ROWS
-            );
-            assert_eq!(par, seq, "threads={threads}");
-            assert_eq!(output_bytes(&par), output_bytes(&seq), "threads={threads}");
-        }
+        let seq = super::diff_rows(
+            &left,
+            &right,
+            &left_schema,
+            &right_schema,
+            &keys,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        assert!(seq.counts.rows_changed >= crate::cell_reorder::PARALLEL_SORT_MIN_LEN);
+        assert!(seq.cells_changed.num_rows() > crate::cell_reorder::PARALLEL_INTERLEAVE_MIN_ROWS);
+        assert_stream_and_resident_match(
+            &left,
+            &right,
+            &left_schema,
+            &right_schema,
+            &keys,
+            &[2, 4, 18],
+            &seq,
+        );
         super::MIN_PARALLEL_ROWS_OVERRIDE.with(|gate| gate.set(None));
-        assert!(super::cell_streaming_passes() >= before + 3);
     }
 }
 
